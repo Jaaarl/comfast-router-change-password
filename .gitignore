@@ -1,0 +1,12 @@
+# local data (encrypted router credentials, master key, history)
+data/
+
+# build outputs
+bin/
+dist/
+*.exe
+
+# editor / OS noise
+.DS_Store
+Thumbs.db
+*.swp

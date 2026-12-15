@@ -1,0 +1,173 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <title>WiFi Rotator</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%230f766e'/%3E%3Ctext x='32' y='42' font-family='Arial' font-size='26' font-weight='700' text-anchor='middle' fill='white'%3EWR%3C/text%3E%3C/svg%3E">
+  <link rel="stylesheet" href="/style.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="brand">
+        <span class="brand-mark" aria-hidden="true">WR</span>
+        <div>
+          <div class="brand-name">WiFi Rotator</div>
+          <div class="brand-sub">One-click WiFi password rotation</div>
+        </div>
+      </div>
+      <div class="topbar-actions">
+        <span id="version-label" class="version"></span>
+        <button id="logout-btn" class="btn btn-ghost hidden" type="button">Sign out</button>
+      </div>
+    </div>
+  </header>
+
+  <main class="page">
+    <section id="view-loading" class="view">
+      <div class="center-card">
+        <div class="spinner" aria-hidden="true"></div>
+        <p class="muted">Connecting to the app…</p>
+      </div>
+    </section>
+
+    <section id="view-setup" class="view hidden">
+      <div class="auth-card">
+        <h1>Create your app password</h1>
+        <p class="muted">This password protects the app and the encrypted router credentials it stores. It is separate from your router and WiFi passwords.</p>
+        <form id="setup-form" novalidate>
+          <label for="setup-password">App password</label>
+          <input id="setup-password" type="password" autocomplete="new-password" minlength="8" required placeholder="At least 8 characters">
+          <label for="setup-confirm">Confirm app password</label>
+          <input id="setup-confirm" type="password" autocomplete="new-password" minlength="8" required placeholder="Repeat the password">
+          <p id="setup-error" class="form-error hidden" role="alert"></p>
+          <button id="setup-btn" class="btn btn-primary btn-block" type="submit">Create password &amp; continue</button>
+        </form>
+      </div>
+    </section>
+
+    <section id="view-login" class="view hidden">
+      <div class="auth-card">
+        <h1>Sign in</h1>
+        <p class="muted">Enter the app password you created for WiFi Rotator.</p>
+        <form id="login-form" novalidate>
+          <label for="login-password">App password</label>
+          <input id="login-password" type="password" autocomplete="current-password" required placeholder="App password">
+          <p id="login-error" class="form-error hidden" role="alert"></p>
+          <button id="login-btn" class="btn btn-primary btn-block" type="submit">Sign in</button>
+        </form>
+      </div>
+    </section>
+
+    <section id="view-dashboard" class="view hidden">
+      <div class="hero">
+        <div>
+          <h1>Managed devices</h1>
+          <p class="muted">Add each router or access point once, then rotate the WiFi passwords of enabled SSIDs in one click. Every change is read back from the device to verify it.</p>
+        </div>
+        <button id="toggle-add-btn" class="btn btn-primary" type="button">+ Add device</button>
+      </div>
+
+      <section id="add-device-panel" class="card add-panel hidden" aria-labelledby="add-device-title">
+        <h2 id="add-device-title">Add a router or access point</h2>
+        <p class="muted">The app logs in to the router's management interface over your LAN. Driver detection currently supports <strong>COMFAST EW72 V2</strong> (CF-EW72V2 firmware) and compatible SHpack models.</p>
+        <form id="add-device-form" novalidate>
+          <div class="form-grid">
+            <div>
+              <label for="device-name">Display name <span class="optional">(optional)</span></label>
+              <input id="device-name" type="text" maxlength="80" placeholder="e.g. Living room AP" autocomplete="off">
+            </div>
+            <div>
+              <label for="device-url">Router address</label>
+              <input id="device-url" type="text" inputmode="url" required placeholder="http://192.168.0.205" autocomplete="off" spellcheck="false">
+            </div>
+            <div>
+              <label for="device-username">Admin username</label>
+              <input id="device-username" type="text" value="admin" required autocomplete="off" spellcheck="false">
+            </div>
+            <div>
+              <label for="device-password">Router admin password</label>
+              <input id="device-password" type="password" required autocomplete="new-password" placeholder="Router management password">
+            </div>
+          </div>
+          <p class="hint">Credentials are encrypted before being saved and are never shown again after you add the device.</p>
+          <p id="add-device-error" class="form-error hidden" role="alert"></p>
+          <div class="form-actions">
+            <button id="add-device-btn" class="btn btn-primary" type="submit">Connect &amp; add device</button>
+            <button id="cancel-add-btn" class="btn btn-ghost" type="button">Cancel</button>
+          </div>
+        </form>
+      </section>
+
+      <section aria-labelledby="devices-title">
+        <div class="section-head">
+          <h2 id="devices-title">Devices</h2>
+          <span id="device-count" class="pill"></span>
+        </div>
+        <div id="devices-empty" class="empty hidden">
+          <p><strong>No devices yet.</strong></p>
+          <p class="muted">Add your first router or access point to get started.</p>
+        </div>
+        <div id="devices-list" class="stack"></div>
+      </section>
+
+      <section id="change-panel" class="card change-panel hidden" aria-labelledby="change-title">
+        <div class="section-head">
+          <div>
+            <h2 id="change-title">One-click password change</h2>
+            <p class="muted">Enabled, password-protected WiFi APs on selected devices get the new password. Disabled SSIDs, management SSIDs, LAN/WAN and bridge uplink settings are left untouched.</p>
+          </div>
+        </div>
+        <form id="change-form" novalidate>
+          <fieldset class="mode-group">
+            <legend>New WiFi password</legend>
+            <label class="mode-option">
+              <input type="radio" name="change-mode" value="custom" checked>
+              <span><strong>Enter a password</strong><small>Use the same password for every selected device (8–63 printable characters).</small></span>
+            </label>
+            <div id="custom-password-wrap" class="mode-detail">
+              <label for="custom-password" class="sr-only">New WiFi password</label>
+              <input id="custom-password" type="text" autocomplete="off" autocapitalize="off" spellcheck="false" maxlength="63" placeholder="New WiFi password (8–63 characters)">
+            </div>
+            <label class="mode-option">
+              <input type="radio" name="change-mode" value="unique">
+              <span><strong>Generate a unique password per device</strong><small>20 random characters for each device. Recommended.</small></span>
+            </label>
+            <label class="mode-option">
+              <input type="radio" name="change-mode" value="shared">
+              <span><strong>Generate one shared password for all devices</strong><small>20 random characters, the same on every selected device.</small></span>
+            </label>
+          </fieldset>
+          <p class="hint">WiFi clients on the affected SSIDs will disconnect and need the new password. The job can take up to about a minute per device while it restarts its radios and verifies the result.</p>
+          <p id="change-error" class="form-error hidden" role="alert"></p>
+          <div class="form-actions">
+            <button id="change-btn" class="btn btn-primary btn-large" type="submit">Change WiFi passwords</button>
+            <span id="change-busy" class="busy-note hidden"><span class="spinner spinner-small" aria-hidden="true"></span> Working… waiting for devices to reconnect and verify. Do not close this page.</span>
+          </div>
+        </form>
+      </section>
+
+      <section id="result-panel" class="card result-panel hidden" aria-labelledby="result-title">
+        <div class="section-head">
+          <h2 id="result-title">Job result</h2>
+          <button id="close-result-btn" class="btn btn-ghost btn-small" type="button">Close</button>
+        </div>
+        <div id="result-content"></div>
+      </section>
+
+      <section aria-labelledby="history-title">
+        <div class="section-head">
+          <h2 id="history-title">History</h2>
+        </div>
+        <div id="history-empty" class="empty hidden"><p class="muted">No jobs yet. Your password changes and rollbacks will appear here.</p></div>
+        <div id="history-list" class="stack"></div>
+      </section>
+    </section>
+  </main>
+
+  <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
+</body>
+</html>

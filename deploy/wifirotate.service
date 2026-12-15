@@ -1,0 +1,40 @@
+[Unit]
+Description=WiFi Rotator - one-click router WiFi password rotation
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=wifirotate
+Group=wifirotate
+StateDirectory=wifirotate
+StateDirectoryMode=0700
+ExecStart=/opt/wifirotate/wifirotate -addr 0.0.0.0:8080 -data /var/lib/wifirotate
+Restart=on-failure
+RestartSec=3
+
+# Memory limits for the 1 GB Banana Pi M2 Berry
+Environment=GOMEMLIMIT=80MiB
+Environment=GOGC=50
+MemoryHigh=96M
+MemoryMax=128M
+
+# Hardening
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+ProtectClock=true
+RestrictSUIDSGID=true
+RestrictRealtime=true
+LockPersonality=true
+CapabilityBoundingSet=
+AmbientCapabilities=
+ReadWritePaths=/var/lib/wifirotate
+
+[Install]
+WantedBy=multi-user.target
