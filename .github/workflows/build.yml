@@ -1,0 +1,73 @@
+name: Build binaries
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Test and vet
+        run: |
+          go test ./...
+          go vet ./...
+
+      - name: Build binaries
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          build() {
+            local name="$1" goos="$2" goarch="$3" goarm="${4:-}"
+            if [ -n "$goarm" ]; then
+              CGO_ENABLED=0 GOOS="$goos" GOARCH="$goarch" GOARM="$goarm" \
+                go build -trimpath -ldflags "-s -w" -o "dist/$name" ./cmd/wifirotate
+            else
+              CGO_ENABLED=0 GOOS="$goos" GOARCH="$goarch" \
+                go build -trimpath -ldflags "-s -w" -o "dist/$name" ./cmd/wifirotate
+            fi
+          }
+          build wifirotate-linux-armv7 linux arm 7
+          build wifirotate-linux-arm64 linux arm64
+          build wifirotate-linux-amd64 linux amd64
+          build wifirotate-linux-386 linux 386
+          build wifirotate-windows-amd64.exe windows amd64
+          chmod +x dist/wifirotate-linux-*
+          cp deploy/wifirotate.service dist/wifirotate.service
+          (cd dist && sha256sum wifirotate-* > SHA256SUMS.txt)
+          ls -lh dist
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: wifirotate-binaries
+          path: dist/
+          if-no-files-found: error
+
+      - name: Publish GitHub Release for v* tags
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --clobber
+          else
+            gh release create "$TAG" dist/* --title "WiFi Rotator $TAG" --generate-notes
+          fi

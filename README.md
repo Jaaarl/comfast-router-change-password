@@ -148,6 +148,23 @@ The M2 Berry uses an Allwinner R40 (32-bit ARMv7), so build with `GOARCH=arm GOA
 GOOS=linux GOARCH=arm GOARM=7 go build -trimpath -ldflags "-s -w" -o dist/wifirotate-linux-armv7 ./cmd/wifirotate
 ```
 
+### Automatic GitHub Actions builds and releases
+
+`.github/workflows/build.yml` runs automatically on every push (and can also be started manually from the Actions tab):
+
+- Runs `go test ./...` and `go vet ./...`.
+- Cross-compiles static (`CGO_ENABLED=0`) binaries for Linux ARMv7, Linux ARM64, Linux x86_64, Linux x86 (32-bit) and Windows x86_64, plus `wifirotate.service` and `SHA256SUMS.txt`.
+- Uploads everything as the workflow artifact **`wifirotate-binaries`** (download it from the completed Actions run).
+- When you push a version tag such as `v0.1.1`, it also creates/updates the matching **GitHub Release** and attaches all binaries, the systemd service and checksums automatically.
+
+```bash
+git tag -a v0.1.1 -m "WiFi Rotator v0.1.1"
+git push origin v0.1.1
+# Then open the repository's Releases page (or Actions run) to download.
+```
+
+For a normal branch push, no release is published — only the downloadable Actions artifact is produced. The workflow uses the repository's `GITHUB_TOKEN` with `contents: write`; no extra secret is needed.
+
 On the Pi (Armbian/Debian example):
 
 ```bash
