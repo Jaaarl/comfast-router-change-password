@@ -27,6 +27,11 @@ A small, memory-conscious web app for changing the WiFi passwords of routers and
   - bridge/repeater uplink credentials are unchanged,
   - the result is stable: two matching read-backs separated by a short settling period are required, so a brief mid-restart response is not reported as final success.
 - Job history with viewable/copyable passwords and rollback to previously recorded keys.
+- **Optional Telegram integration** (off by default; configured in the web UI):
+  - After each password-change or rollback job, sends the new (or restored) WiFi passwords for successful/unverified changes **only to the configured Telegram group chat**. Failed/unverified states are labelled; old passwords and admin credentials are never included.
+  - A Telegram bot command flow in a **private chat** can change a selected SSID's password: `/change` asks for the app password first, then lists the available SSIDs by number, asks for the new WiFi password, and waits for explicit confirmation before running the same verified/rollback-capable job runner as the web UI.
+  - The bot only accepts `/change` in private chats (group chats can only use `/id` for setup). App-password attempts are rate-limited (5 failures per Telegram user per 10 minutes), authorization expires after 10 minutes, failed attempts and password-echo prevention are built in, and an optional Telegram user-ID allowlist restricts who can start `/change`.
+  - Bot commands are `/change`, `/cancel`, `/id`, and `/help`.
 - App login with PBKDF2-hashed password, server-side sessions, CSRF protection, login rate limiting, and security headers.
 
 ## Live verification
@@ -74,6 +79,29 @@ Flags / environment variables:
 | `-data` | `WIFIROTATE_DATA` | `data` | Directory for `store.json` and `master.key` |
 
 A local Windows build is already available at `bin/wifirotate.exe`; the ARMv7 Linux build for the Banana Pi is at `dist/wifirotate-linux-armv7`.
+
+### Telegram integration setup
+
+Telegram support is disabled until you configure it in the app's **Telegram integration** panel. The bot uses outbound HTTPS long polling to `api.telegram.org`, so the Pi needs outbound internet access but no public IP, port forwarding, or webhook.
+
+1. Create a bot with Telegram's `@BotFather` and copy its bot token. Treat the token like a password: it grants full control of the bot.
+2. Add the bot to the private group that should receive new WiFi passwords. Send `/id` (or `/id@YourBotName` if other bots are present) in that group and note the **negative numeric group chat ID** (for example `-1001234567890`). Using the group's numeric ID is recommended so the bot targets only that exact group.
+3. In the web app, open **Telegram integration**:
+   - **Bot token:** paste the token from BotFather. It is encrypted at rest and never returned by the API or shown again; leave the field blank on later saves to keep the saved token.
+   - **Notification group chat ID:** paste the negative group ID from step 2. `@channelusername` is also accepted, but a numeric group ID is safer.
+   - Check **Enable Telegram integration** to start the bot command listener.
+   - Check **Send new WiFi passwords to this group** to post new/restored passwords to that group after change/rollback jobs. Leave it unchecked to use only private-chat `/change` commands without group broadcasts.
+   - Optionally set **Allowed Telegram user IDs** (comma-separated numeric user IDs from `/id` in a private chat). If set, only those users may use `/change`. The app password is still always required.
+   - Save, then use **Send test message to group** to verify the bot can post to the configured group. The status badge shows the connected bot username once polling starts.
+4. In a **private chat** with the bot, send `/change`:
+   1. Send your app password when asked (the bot tries to delete that message; it is not stored).
+   2. Reply with the SSID number(s) to change (for example `1,3` or `all`).
+   3. Send the new WiFi password (8–63 printable ASCII characters).
+   4. Reply `yes` to apply, or `/cancel` at any step to abort.
+
+   The private-chat confirmation does not echo passwords; the new passwords are posted only to the configured notification group. `/id` shows your chat/user IDs, and `/help` lists commands. `/change` is refused in group chats, and group messages never trigger password changes.
+
+Do not run two app instances against the same bot token; Telegram only allows one active `getUpdates` consumer per bot. The last confirmed update offset is persisted so commands are not replayed after a restart.
 
 ### Local TP-Link Archer A6 V4 emulator
 
@@ -134,6 +162,7 @@ Then open `http://<pi-ip>:8080/` and complete first-run setup.
 - Encrypted JSON store in memory; secrets encrypted with AES-256-GCM using `master.key` (32 random bytes, mode `0600`; the data directory is mode `0700`).
 - Device jobs run with at most **3 concurrent workers**, short HTTP timeouts, and a 2-minute cap per device.
 - The provided `deploy/wifirotate.service` sets `MemoryHigh=96M`, `MemoryMax=128M`, and `GOMEMLIMIT=80MiB`.
+- Telegram is off by default. When enabled, it adds one outbound long-polling goroutine and one notification worker; update batches, pending bot flows (max 100), the auth-failure map, the notification queue (16 jobs) and Telegram-triggered change jobs (one at a time) are all bounded. Messages are capped below Telegram's 4096-character limit and the bot token is encrypted at rest.
 - Frontend is three small embedded files (HTML/CSS/JS) with no framework or external assets.
 
 ### Banana Pi networking note
@@ -146,8 +175,10 @@ Run the Pi on a **wired Ethernet connection or a separate management network**. 
 - App password hashes use PBKDF2-HMAC-SHA256 (210,000 iterations, per-install salt).
 - Session cookies are `HttpOnly`, `SameSite=Strict`; sessions live only in memory and expire after 12 hours.
 - All state-changing API calls require a per-session `X-CSRF-Token` header.
-- Device admin passwords, old job keys, and new job keys are encrypted at rest; device snapshots never store current WiFi keys.
-- API responses never include stored router admin passwords or keys from snapshots. Job results intentionally show old/new WiFi keys to the signed-in app user.
+- Device admin passwords, old job keys, new job keys, and the Telegram bot token are encrypted at rest; device snapshots never store current WiFi keys.
+- API responses never include stored router admin passwords or keys from snapshots. The Telegram bot token is never returned by the API (only a `bot_token_set` flag); saving with a blank token keeps it. Job results intentionally show old/new WiFi keys to the signed-in app user.
+- Telegram notifications send new/restored WiFi passwords for successful/unverified changes **only** to the configured group chat (numeric group IDs must be negative). Anyone in that group can read them, so use a private group. Change notifications never include old passwords or router admin credentials. The private-chat bot flow requires the app password, has a 5-failure/10-minute per-user limit, uses a 10-minute authorization window, attempts to delete the app-password message, and does not echo new passwords in the private chat. Notification failures are logged with the token redacted.
+- Telegram bot commands are accepted only in private chats (only `/id` responds in groups); optional allowed user IDs add a second gate on top of the app password. The bot makes outbound HTTPS requests only; no webhook is exposed. The stored update offset is advanced before a command is processed so a restart/crash cannot replay a password-changing command.
 - Router management interfaces (including COMFAST's) are HTTP-only unless local HTTPS is enabled on the TP-Link (self-signed certificates are accepted for HTTPS device URLs); use a trusted LAN or VPN. The app does not trust proxy headers and rate-limits failed app sign-ins per source IP.
 - TP-Link allows only one local management session/token generation at a time; being logged into the router's own web UI can invalidate the app's session, and a fresh login may log the browser out. The driver authenticates freshly for each operation and logs out when done.
 
@@ -168,6 +199,9 @@ All endpoints except `/api/status`, `/api/setup`, and `/api/login` require the s
 | POST | `/api/change` | Run password change job (`device_ids`, `mode`, optional `password`, optional `ssids` array; when `ssids` is supplied only SSIDs with those exact names are changed, an empty array is rejected, omitted keeps legacy change-all behaviour) |
 | GET | `/api/jobs` | Recent jobs, newest first |
 | POST | `/api/jobs/{id}/rollback` | Roll back a change job |
+| GET | `/api/settings/telegram` | Telegram integration settings view (token masked as `bot_token_set`), bot username, and listener status |
+| POST | `/api/settings/telegram` | Save Telegram settings (`enabled`, optional `bot_token`, `group_chat_id`, `notify_group`, `allowed_user_ids` string); blank token keeps the saved token |
+| POST | `/api/settings/telegram/test` | Verify the saved bot token and send a test message to the saved group chat ID |
 
 ## COMFAST driver details
 
@@ -231,8 +265,9 @@ go vet ./...
 - `internal/drivers/comfast`: fake SHpack router tests for login, info, snapshot, separate-mode payload construction, key-only changes, idempotency, validation-before-write, combined-mode payload preservation, single-band request synchronization, combined-mode conflict rejection, combined rollback, save errors, uncertain outcomes, and session re-login.
 - `internal/drivers/tplink`: protocol emulator tests for login key exchange, wrong-password and unsupported-model rejection, Smart Connect on/off snapshots, unified host change propagation and conflict rejection, independent per-band changes, **guest-only targeting with a special-character password leaving host bands untouched**, idempotency, validation-before-write, special-character keys/SSIDs, write-failure outcomes, rollback and re-login after logout.
 - `internal/tplinkemu`: in-memory Archer A6 V4 SU/MER RPC emulator (challenge token, 1024-bit test RSA key exchange, AES-128-CBC encrypted RPC frames, signature/sequence validation, host/guest/IoT block reads/writes, Smart Connect, logout challenge rotation, write-failure injection).
-- `internal/store`: encryption-at-rest checks, master-key checks, device/job persistence (including job target SSID lists).
+- `internal/store`: encryption-at-rest checks, master-key checks, device/job persistence (including job target SSID lists), and Telegram settings persistence/encryption (token never in plaintext, blank-token preservation, runtime reset on token change).
 - `internal/server`: full HTTP flow with a fake driver — setup, CSRF, device add, change, **per-SSID selection (guest-only, host-only, empty selection, missing SSID) and targeted rollback**, combined-mode change/rollback, post-save flap absorption by the stability check, auth/logout, secret-leak checks — plus end-to-end TP-Link Archer A6 V4 integration tests (real driver + protocol emulator, driver auto-detection with COMFAST registered first, Smart Connect on/off, host-only and guest-only SSID targeting).
+- `internal/server` Telegram tests use a fake Bot API server (no real Telegram network access): settings validation/masking, group-only test message, token redaction, blank-token update, full `/change` conversation (allowlist, app-password rejection/rate limiting, numbered SSID selection, slash-prefixed input, new-password validation, no echo, confirmation, duplicate-confirmation protection, group `/id` but no group changes), HTTP change/rollback notifications to the configured group only, no notifications when disabled, formatting/truncation, HTML escaping, old-key omission, and failed-device password omission.
 
 ## Project layout
 

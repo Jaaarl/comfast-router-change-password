@@ -98,6 +98,73 @@ func TestStoreEncryptsSecretsAtRest(t *testing.T) {
 	}
 }
 
+func TestTelegramSettingsEncryptionAndRuntime(t *testing.T) {
+	dir := t.TempDir()
+	s, err := Open(dir)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	token := "123456789:AAFakeTelegramBotTokenForStoreTests_abcdef"
+	err = s.SaveTelegramSettings(TelegramSettings{
+		Enabled: true, BotToken: token, GroupChatID: "-1001234567890",
+		NotifyGroup: true, AllowedUserIDs: []string{"111", "222"},
+	})
+	if err != nil {
+		t.Fatalf("SaveTelegramSettings: %v", err)
+	}
+	raw, _ := os.ReadFile(filepath.Join(dir, storeFile))
+	if strings.Contains(string(raw), token) {
+		t.Fatal("store file contains plaintext Telegram bot token")
+	}
+	if !strings.Contains(string(raw), "-1001234567890") {
+		t.Fatal("group chat ID should persist")
+	}
+	got := s.GetTelegramSettings()
+	if !got.Enabled || got.BotToken != token || got.GroupChatID != "-1001234567890" || !got.NotifyGroup || len(got.AllowedUserIDs) != 2 {
+		t.Fatalf("settings mismatch: %+v", got)
+	}
+	if err := s.UpdateTelegramBotUsername("test_bot"); err != nil {
+		t.Fatalf("UpdateTelegramBotUsername: %v", err)
+	}
+	if err := s.AdvanceTelegramUpdateID(500); err != nil {
+		t.Fatalf("AdvanceTelegramUpdateID: %v", err)
+	}
+	if err := s.AdvanceTelegramUpdateID(400); err != nil {
+		t.Fatalf("Advance backwards: %v", err)
+	}
+
+	// Blank token keeps the saved token and runtime state.
+	if err := s.SaveTelegramSettings(TelegramSettings{
+		Enabled: true, GroupChatID: "-100999", NotifyGroup: false, AllowedUserIDs: []string{"333"},
+	}); err != nil {
+		t.Fatalf("save with blank token: %v", err)
+	}
+	got = s.GetTelegramSettings()
+	if got.BotToken != token || got.BotUsername != "test_bot" || got.LastUpdateID != 500 || got.GroupChatID != "-100999" {
+		t.Fatalf("blank-token save changed token/runtime: %+v", got)
+	}
+
+	// Reopen and verify everything decrypts/loads.
+	s2, err := Open(dir)
+	if err != nil {
+		t.Fatalf("reopen: %v", err)
+	}
+	got = s2.GetTelegramSettings()
+	if got.BotToken != token || got.BotUsername != "test_bot" || got.LastUpdateID != 500 || len(got.AllowedUserIDs) != 1 || got.AllowedUserIDs[0] != "333" {
+		t.Fatalf("reloaded Telegram settings mismatch: %+v", got)
+	}
+
+	// Changing the token resets bot runtime state.
+	newToken := "987654321:AAOtherFakeTelegramBotTokenForStoreTests_xyz"
+	if err := s2.SaveTelegramSettings(TelegramSettings{Enabled: false, BotToken: newToken}); err != nil {
+		t.Fatalf("change token: %v", err)
+	}
+	got = s2.GetTelegramSettings()
+	if got.BotToken != newToken || got.BotUsername != "" || got.LastUpdateID != 0 {
+		t.Fatalf("token change did not reset runtime: %+v", got)
+	}
+}
+
 func TestStoreRefusesMissingMasterKey(t *testing.T) {
 	dir := t.TempDir()
 	s, err := Open(dir)

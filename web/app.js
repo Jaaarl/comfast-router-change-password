@@ -11,9 +11,14 @@
     knownDeviceIds: new Set(),
     ssidSelected: new Set(),
     busy: false,
-    view: 'loading'
+    view: 'loading',
+    telegram: null,
+    telegramLoaded: false,
+    telegramFormDirty: false,
+    telegramBusy: false
   };
   var toastTimer = null;
+  var telegramRefreshTimer = null;
 
   // ---------- small helpers ----------
 
@@ -157,6 +162,11 @@
     state.devices = [];
     state.jobs = [];
     state.resultJob = null;
+    state.telegram = null;
+    state.telegramLoaded = false;
+    state.telegramFormDirty = false;
+    state.telegramBusy = false;
+    if (telegramRefreshTimer) { clearTimeout(telegramRefreshTimer); telegramRefreshTimer = null; }
     $('login-form').reset();
     setFormError('login-error', '');
     setView('login');
@@ -226,9 +236,10 @@
 
   async function loadDashboard() {
     try {
-      var results = await Promise.all([api('/api/devices'), api('/api/jobs')]);
+      var results = await Promise.all([api('/api/devices'), api('/api/jobs'), api('/api/settings/telegram')]);
       state.devices = (results[0] && results[0].devices) || [];
       state.jobs = (results[1] && results[1].jobs) || [];
+      state.telegram = results[2] || null;
       // Auto-select newly discovered devices, keep existing selections, drop removed ones.
       var present = new Set(state.devices.map(function (d) { return d.id; }));
       state.selected.forEach(function (id) { if (!present.has(id)) state.selected.delete(id); });
@@ -242,6 +253,7 @@
       renderDevices();
       renderHistory();
       renderResult();
+      renderTelegramSettings(false);
     } catch (e) {
       if (state.view === 'dashboard') toast(e.message, true);
     }
@@ -717,6 +729,137 @@
     });
   }
 
+  // ---------- Telegram settings ----------
+
+  function applyTelegramFields(tg) {
+    $('telegram-enabled').checked = !!tg.enabled;
+    $('telegram-token').value = '';
+    $('telegram-group-id').value = tg.group_chat_id || '';
+    $('telegram-notify').checked = !!tg.notify_group;
+    $('telegram-allowed').value = tg.allowed_user_ids || '';
+    state.telegramLoaded = true;
+    state.telegramFormDirty = false;
+  }
+
+  function renderTelegramSettings(populate) {
+    var tg = state.telegram;
+    if (!tg) return;
+    if (populate || !state.telegramLoaded) applyTelegramFields(tg);
+
+    var badge = $('telegram-badge');
+    var badgeClass = 'badge';
+    var badgeText = 'Disabled';
+    if (!tg.enabled) {
+      badgeText = 'Disabled';
+    } else if (tg.status && tg.status.last_error) {
+      badgeClass += ' badge-danger';
+      badgeText = 'Connection error';
+    } else if (tg.status && tg.status.running) {
+      badgeClass += ' badge-ok';
+      badgeText = 'Connected' + (tg.bot_username ? ' · @' + tg.bot_username : '');
+    } else if (tg.bot_token_set) {
+      badgeClass += ' badge-warn';
+      badgeText = 'Starting…';
+    } else {
+      badgeClass += ' badge-danger';
+      badgeText = 'Needs token';
+    }
+    badge.className = badgeClass;
+    badge.textContent = badgeText;
+
+    var username = (tg.status && tg.status.username) || tg.bot_username || '';
+    var statusLine = '';
+    if (!tg.enabled) {
+      statusLine = 'Telegram integration is disabled. Save settings with “Enable Telegram integration” checked to start the bot.';
+    } else if (tg.status && tg.status.last_error) {
+      statusLine = 'Bot connection issue: ' + tg.status.last_error + (tg.status.running ? ' (retrying automatically)' : '');
+    } else if (tg.status && tg.status.running) {
+      statusLine = 'Bot connected' + (username ? ' as @' + username : '') + '. ' +
+        (tg.notify_group && tg.group_chat_id ? 'New passwords will be sent only to group ' + tg.group_chat_id + '.' : 'Group notifications are off; /change still works in a private chat.');
+    } else if (tg.bot_token_set) {
+      statusLine = 'Bot listener is starting…';
+    } else {
+      statusLine = 'Save a bot token from @BotFather to start the bot.';
+    }
+    $('telegram-status-line').textContent = statusLine;
+
+    $('telegram-token').placeholder = tg.bot_token_set ? 'Saved — leave blank to keep it' : '123456789:AA...';
+    $('telegram-token-hint').textContent = tg.bot_token_set
+      ? ('Token saved' + (username ? ' · bot @' + username : (tg.enabled ? ' · waiting for connection' : ' · integration disabled')))
+      : 'Not saved yet. Create a bot with @BotFather and paste its token here.';
+  }
+
+  async function refreshTelegramSettings() {
+    if (state.view !== 'dashboard') return;
+    try {
+      state.telegram = await api('/api/settings/telegram');
+      renderTelegramSettings(false);
+    } catch (e) { /* status refresh is best-effort */ }
+  }
+
+  function scheduleTelegramRefresh(delay) {
+    if (telegramRefreshTimer) clearTimeout(telegramRefreshTimer);
+    telegramRefreshTimer = setTimeout(function () {
+      telegramRefreshTimer = null;
+      refreshTelegramSettings();
+    }, delay);
+  }
+
+  function setTelegramBusy(busy) {
+    state.telegramBusy = busy;
+    $('telegram-save-btn').disabled = busy;
+    $('telegram-test-btn').disabled = busy;
+    show($('telegram-busy'), busy);
+  }
+
+  function setTelegramOk(message) {
+    var node = $('telegram-ok');
+    node.textContent = message || '';
+    show(node, !!message);
+  }
+
+  async function handleTelegramSave(ev) {
+    ev.preventDefault();
+    if (state.telegramBusy) return;
+    setFormError('telegram-error', '');
+    setTelegramOk('');
+    var payload = {
+      enabled: $('telegram-enabled').checked,
+      bot_token: $('telegram-token').value.trim(),
+      group_chat_id: $('telegram-group-id').value.trim(),
+      notify_group: $('telegram-notify').checked,
+      allowed_user_ids: $('telegram-allowed').value.trim()
+    };
+    setTelegramBusy(true);
+    try {
+      state.telegram = await api('/api/settings/telegram', { method: 'POST', body: payload });
+      renderTelegramSettings(true);
+      setTelegramOk('Telegram settings saved.' + (payload.enabled ? ' Connecting the bot…' : ''));
+      scheduleTelegramRefresh(1200);
+    } catch (e) {
+      setFormError('telegram-error', e.message);
+    } finally {
+      setTelegramBusy(false);
+    }
+  }
+
+  async function handleTelegramTest() {
+    if (state.telegramBusy) return;
+    setFormError('telegram-error', '');
+    setTelegramOk('');
+    setTelegramBusy(true);
+    try {
+      var data = await api('/api/settings/telegram/test', { method: 'POST', body: {} });
+      setTelegramOk('Test message sent to group ' + data.group_chat_id +
+        (data.bot_username ? ' as @' + data.bot_username : '') + '.');
+      scheduleTelegramRefresh(200);
+    } catch (e) {
+      setFormError('telegram-error', e.message);
+    } finally {
+      setTelegramBusy(false);
+    }
+  }
+
   // ---------- boot ----------
 
   function bindEvents() {
@@ -743,6 +886,12 @@
     $('close-result-btn').addEventListener('click', function () {
       state.resultJob = null;
       show($('result-panel'), false);
+    });
+    $('telegram-form').addEventListener('submit', handleTelegramSave);
+    $('telegram-test-btn').addEventListener('click', handleTelegramTest);
+    ['telegram-enabled', 'telegram-token', 'telegram-group-id', 'telegram-notify', 'telegram-allowed'].forEach(function (id) {
+      $(id).addEventListener('input', function () { state.telegramFormDirty = true; });
+      $(id).addEventListener('change', function () { state.telegramFormDirty = true; });
     });
   }
 

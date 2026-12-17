@@ -179,6 +179,58 @@
         <div id="history-empty" class="empty hidden"><p class="muted">No jobs yet. Your password changes and rollbacks will appear here.</p></div>
         <div id="history-list" class="stack"></div>
       </section>
+
+      <section id="telegram-panel" class="card telegram-panel" aria-labelledby="telegram-title">
+        <div class="section-head">
+          <div>
+            <h2 id="telegram-title">Telegram integration</h2>
+            <p class="muted">Send new WiFi passwords to one configured group, and optionally let an authorized Telegram user change an SSID password from a private chat with your bot.</p>
+          </div>
+          <span id="telegram-badge" class="badge">Not configured</span>
+        </div>
+        <form id="telegram-form" novalidate>
+          <label class="check-line">
+            <input id="telegram-enabled" type="checkbox">
+            <span><strong>Enable Telegram integration</strong><small>Starts the bot command listener and allows group notifications.</small></span>
+          </label>
+          <p id="telegram-status-line" class="hint"></p>
+          <div class="form-grid">
+            <div>
+              <label for="telegram-token">Bot token <span class="optional">(from @BotFather)</span></label>
+              <input id="telegram-token" type="password" autocomplete="new-password" spellcheck="false" placeholder="123456789:AA...">
+              <p id="telegram-token-hint" class="hint">Not saved yet.</p>
+            </div>
+            <div>
+              <label for="telegram-group-id">Notification group chat ID</label>
+              <input id="telegram-group-id" type="text" autocomplete="off" spellcheck="false" placeholder="-1001234567890">
+              <p class="hint">Add the bot to your group, send <code>/id</code> there, and paste the group Chat ID here.</p>
+            </div>
+          </div>
+          <label class="check-line">
+            <input id="telegram-notify" type="checkbox">
+            <span><strong>Send new WiFi passwords to this group</strong><small>After each password change or rollback, post the new/restored passwords for successful or unverified changes only to this configured group.</small></span>
+          </label>
+          <div class="form-grid">
+            <div>
+              <label for="telegram-allowed">Allowed Telegram user IDs <span class="optional">(optional)</span></label>
+              <input id="telegram-allowed" type="text" autocomplete="off" spellcheck="false" placeholder="111111111, 222222222">
+              <p class="hint">If set, only these Telegram users may use <code>/change</code>. Your app password is always required. Send <code>/id</code> to the bot to find your user ID.</p>
+            </div>
+          </div>
+          <div class="tg-commands">
+            <strong>Bot commands (private chat):</strong>
+            <code>/change</code> start a password change (asks for your app password, SSID number(s), new password and confirmation) ·
+            <code>/cancel</code> abort · <code>/id</code> show chat/user IDs · <code>/help</code>
+          </div>
+          <p id="telegram-error" class="form-error hidden" role="alert"></p>
+          <p id="telegram-ok" class="form-ok hidden" role="status"></p>
+          <div class="form-actions">
+            <button id="telegram-save-btn" class="btn btn-primary" type="submit">Save Telegram settings</button>
+            <button id="telegram-test-btn" class="btn btn-ghost" type="button">Send test message to group</button>
+            <span id="telegram-busy" class="busy-note hidden"><span class="spinner spinner-small" aria-hidden="true"></span> Working…</span>
+          </div>
+        </form>
+      </section>
     </section>
   </main>
 

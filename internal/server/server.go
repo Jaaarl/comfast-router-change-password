@@ -36,6 +36,7 @@ type Server struct {
 	registry *driver.Registry
 	sessions *sessionManager
 	limiter  *loginLimiter
+	telegram *telegramService
 	mux      *http.ServeMux
 
 	openTimeout       time.Duration
@@ -60,8 +61,21 @@ func New(st *store.Store, reg *driver.Registry) *Server {
 		initialDelay:      2500 * time.Millisecond,
 		stabilityInterval: 4 * time.Second,
 	}
+	s.telegram = newTelegramService(s)
 	s.routes()
 	return s
+}
+
+// Start launches background services (currently the Telegram bot/notifier).
+// It returns immediately; canceling ctx stops background polling.
+func (s *Server) Start(ctx context.Context) {
+	s.telegram.Start(ctx)
+}
+
+func (s *Server) notifyTelegramJob(job store.Job) {
+	if s.telegram != nil {
+		s.telegram.NotifyJob(job)
+	}
 }
 
 func (s *Server) routes() {
@@ -78,6 +92,10 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("POST /api/change", s.auth(true, s.handleChange))
 	s.mux.HandleFunc("GET /api/jobs", s.auth(false, s.handleListJobs))
 	s.mux.HandleFunc("POST /api/jobs/{id}/rollback", s.auth(true, s.handleRollback))
+
+	s.mux.HandleFunc("GET /api/settings/telegram", s.auth(false, s.handleGetTelegram))
+	s.mux.HandleFunc("POST /api/settings/telegram", s.auth(true, s.handleSaveTelegram))
+	s.mux.HandleFunc("POST /api/settings/telegram/test", s.auth(true, s.handleTestTelegram))
 
 	s.mux.Handle("GET /", s.staticHandler())
 }
@@ -608,121 +626,12 @@ func (s *Server) handleChange(w http.ResponseWriter, r *http.Request, _ session)
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	switch req.Mode {
-	case "custom", "shared", "unique":
-	default:
-		writeError(w, http.StatusBadRequest, "mode must be custom, shared or unique")
+	job, apiErr := s.executeChange(changeParams{
+		DeviceIDs: req.DeviceIDs, Mode: req.Mode, Password: req.Password, SSIDs: req.SSIDs,
+	})
+	if apiErr != nil {
+		writeError(w, apiErr.Status, apiErr.Msg)
 		return
-	}
-	// Optional SSID filter: omitted means every enabled, password-protected
-	// WiFi network on the selected devices (legacy one-click-all behaviour).
-	// When provided, only networks whose SSID matches a listed name are changed.
-	var onlySSIDs map[string]bool
-	var targetSSIDs []string
-	if req.SSIDs != nil {
-		if len(req.SSIDs) == 0 {
-			writeError(w, http.StatusBadRequest, "Select at least one SSID to change")
-			return
-		}
-		if len(req.SSIDs) > 64 {
-			writeError(w, http.StatusBadRequest, "Too many SSIDs selected")
-			return
-		}
-		onlySSIDs = make(map[string]bool, len(req.SSIDs))
-		for _, ssid := range req.SSIDs {
-			if ssid == "" {
-				writeError(w, http.StatusBadRequest, "SSID name cannot be empty")
-				return
-			}
-			if len(ssid) > 32 {
-				writeError(w, http.StatusBadRequest, "SSID name is too long (max 32 bytes)")
-				return
-			}
-			if !onlySSIDs[ssid] {
-				onlySSIDs[ssid] = true
-				targetSSIDs = append(targetSSIDs, ssid)
-			}
-		}
-	}
-	seen := make(map[string]bool)
-	var devices []store.Device
-	for _, id := range req.DeviceIDs {
-		if seen[id] {
-			continue
-		}
-		seen[id] = true
-		dev, ok := s.store.GetDevice(id)
-		if !ok {
-			writeError(w, http.StatusBadRequest, "Unknown device: "+id)
-			return
-		}
-		devices = append(devices, dev)
-	}
-	if len(devices) == 0 {
-		writeError(w, http.StatusBadRequest, "Select at least one device")
-		return
-	}
-	if len(devices) > maxDevices {
-		writeError(w, http.StatusBadRequest, fmt.Sprintf("Too many devices in one job (max %d)", maxDevices))
-		return
-	}
-
-	newKeys := make([]string, len(devices))
-	switch req.Mode {
-	case "custom":
-		if err := driver.ValidatePSK(req.Password); err != nil {
-			writeError(w, http.StatusBadRequest, err.Error())
-			return
-		}
-		for i := range newKeys {
-			newKeys[i] = req.Password
-		}
-	case "shared":
-		pw, err := generatePassword(20)
-		if err != nil {
-			writeError(w, http.StatusInternalServerError, "Could not generate password")
-			return
-		}
-		for i := range newKeys {
-			newKeys[i] = pw
-		}
-	case "unique":
-		for i := range newKeys {
-			pw, err := generatePassword(20)
-			if err != nil {
-				writeError(w, http.StatusInternalServerError, "Could not generate password")
-				return
-			}
-			newKeys[i] = pw
-		}
-	}
-
-	now := time.Now().UTC()
-	job := store.Job{ID: store.NewID(), Kind: "change", Mode: req.Mode, Status: "running", CreatedAt: now, TargetSSIDs: targetSSIDs}
-	for _, d := range devices {
-		job.Devices = append(job.Devices, store.DeviceResult{
-			DeviceID: d.ID, DeviceName: d.Name, BaseURL: d.BaseURL, Status: "running", Message: "Waiting for worker…",
-		})
-	}
-	if err := s.store.AddJob(job); err != nil {
-		writeError(w, http.StatusInternalServerError, "Could not create job: "+err.Error())
-		return
-	}
-	job = s.runJob(context.Background(), job, devices, nil, newKeys, onlySSIDs)
-	if err := s.store.UpdateJob(job); err != nil {
-		writeError(w, http.StatusInternalServerError, "Job finished, but its result could not be saved: "+err.Error())
-		return
-	}
-	// Refresh stored snapshots for devices that verified successfully.
-	for _, res := range job.Devices {
-		if res.Status != "success" {
-			continue
-		}
-		if dev, ok := s.store.GetDevice(res.DeviceID); ok {
-			dev.LastSeen = res.FinishedAt
-			dev.LastError = ""
-			_ = s.store.SaveDevice(dev)
-		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"job": job})
 }
@@ -807,5 +716,6 @@ func (s *Server) handleRollback(w http.ResponseWriter, r *http.Request, _ sessio
 		source.RolledBack = true
 		_ = s.store.UpdateJob(source)
 	}
+	s.notifyTelegramJob(job)
 	writeJSON(w, http.StatusOK, map[string]any{"job": job})
 }

@@ -128,6 +128,15 @@ form > input + label { margin-top: 12px; }
   border: 1px solid #f6c9c4;
   font-size: 0.9rem;
 }
+.form-ok {
+  margin-top: 12px;
+  padding: 9px 12px;
+  border-radius: var(--radius-sm);
+  background: var(--ok-soft);
+  color: var(--ok);
+  border: 1px solid #b8dfd2;
+  font-size: 0.9rem;
+}
 .form-actions {
   display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin-top: 16px;
 }
@@ -315,6 +324,34 @@ form > input + label { margin-top: 12px; }
 .history-main { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; font-size: 0.9rem; min-width: 0; }
 .history-meta { color: var(--muted); font-size: 0.83rem; }
 .history-actions { display: flex; gap: 8px; align-items: center; }
+
+.telegram-panel { border-color: #c8d8ea; }
+.telegram-panel > .section-head p { margin-top: 4px; max-width: 780px; font-size: 0.9rem; }
+.telegram-panel form { display: flex; flex-direction: column; gap: 4px; }
+.telegram-panel .form-grid { margin-top: 4px; }
+.telegram-panel .hint { margin-top: 6px; }
+.telegram-panel code {
+  font-family: var(--mono); font-size: 0.84em;
+  background: #eef2f7; color: #1e2d42; padding: 1px 5px; border-radius: 4px;
+}
+#telegram-status-line { margin: 2px 0 10px; }
+.check-line {
+  display: flex; align-items: flex-start; gap: 10px;
+  margin: 10px 0 6px; padding: 10px 12px; font-weight: 400;
+  background: #f8fafc; border: 1px solid var(--border); border-radius: var(--radius-sm);
+  cursor: pointer;
+}
+.check-line input[type="checkbox"] {
+  width: 17px; height: 17px; margin: 2px 0 0; flex: none; accent-color: var(--accent); cursor: pointer;
+}
+.check-line span { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.check-line strong { font-size: 0.92rem; }
+.check-line small { color: var(--muted); font-size: 0.83rem; line-height: 1.4; }
+.tg-commands {
+  margin-top: 12px; padding: 10px 12px; border-radius: var(--radius-sm);
+  background: #f1f6fc; border: 1px solid #cfddef; color: #31465e;
+  font-size: 0.86rem; line-height: 1.65;
+}
 
 .toast {
   position: fixed; left: 50%; bottom: 22px; transform: translateX(-50%);

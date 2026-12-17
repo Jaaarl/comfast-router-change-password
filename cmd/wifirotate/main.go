@@ -32,9 +32,14 @@ func main() {
 	reg.Register(comfast.New())
 	reg.Register(tplink.New())
 
+	app := server.New(st, reg)
+	bgCtx, bgCancel := context.WithCancel(context.Background())
+	defer bgCancel()
+	app.Start(bgCtx)
+
 	srv := &http.Server{
 		Addr:              *addr,
-		Handler:           server.New(st, reg).Handler(),
+		Handler:           app.Handler(),
 		ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout:       30 * time.Second,
 		WriteTimeout:      3 * time.Minute,

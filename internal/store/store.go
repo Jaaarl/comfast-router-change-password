@@ -25,13 +25,14 @@ import (
 )
 
 const (
-	storeFile       = "store.json"
-	keyFile         = "master.key"
-	pbkdf2Iter      = 210000
-	maxStoredJobs   = 100
-	aadDeviceSecret = "wifirotate:device-password"
-	aadOldKey       = "wifirotate:job-old-key"
-	aadNewKey       = "wifirotate:job-new-key"
+	storeFile        = "store.json"
+	keyFile          = "master.key"
+	pbkdf2Iter       = 210000
+	maxStoredJobs    = 100
+	aadDeviceSecret  = "wifirotate:device-password"
+	aadOldKey        = "wifirotate:job-old-key"
+	aadNewKey        = "wifirotate:job-new-key"
+	aadTelegramToken = "wifirotate:telegram-token"
 )
 
 // Device is a configured managed router/AP. Password is decrypted in memory and
@@ -83,9 +84,10 @@ type authDisk struct {
 }
 
 type diskStore struct {
-	Auth    *authDisk    `json:"auth,omitempty"`
-	Devices []diskDevice `json:"devices"`
-	Jobs    []diskJob    `json:"jobs"`
+	Auth     *authDisk    `json:"auth,omitempty"`
+	Devices  []diskDevice `json:"devices"`
+	Jobs     []diskJob    `json:"jobs"`
+	Telegram diskTelegram `json:"telegram"`
 }
 
 type diskDevice struct {
@@ -135,14 +137,15 @@ type diskJob struct {
 }
 
 type Store struct {
-	mu      sync.Mutex
-	dir     string
-	path    string
-	keyPath string
-	key     []byte
-	auth    *authDisk
-	devices []*Device
-	jobs    []*Job
+	mu       sync.Mutex
+	dir      string
+	path     string
+	keyPath  string
+	key      []byte
+	auth     *authDisk
+	devices  []*Device
+	jobs     []*Job
+	telegram TelegramSettings
 }
 
 // NewID returns a random 16-character hex identifier.
@@ -312,11 +315,41 @@ func (s *Store) loadDisk(ds *diskStore) error {
 		}
 		s.jobs = append(s.jobs, j)
 	}
+	token := ""
+	if ds.Telegram.BotTokenEnc != "" {
+		var err error
+		token, err = s.open(ds.Telegram.BotTokenEnc, aadTelegramToken)
+		if err != nil {
+			return fmt.Errorf("telegram token: %w", err)
+		}
+	}
+	s.telegram = TelegramSettings{
+		Enabled:        ds.Telegram.Enabled,
+		BotToken:       token,
+		GroupChatID:    ds.Telegram.GroupChatID,
+		NotifyGroup:    ds.Telegram.NotifyGroup,
+		AllowedUserIDs: append([]string(nil), ds.Telegram.AllowedUserIDs...),
+		BotUsername:    ds.Telegram.BotUsername,
+		LastUpdateID:   ds.Telegram.LastUpdateID,
+	}
 	return nil
 }
 
 func (s *Store) persistLocked() error {
 	ds := diskStore{Auth: s.auth}
+	telegramTokenEnc, err := s.seal(s.telegram.BotToken, aadTelegramToken)
+	if err != nil {
+		return err
+	}
+	ds.Telegram = diskTelegram{
+		Enabled:        s.telegram.Enabled,
+		BotTokenEnc:    telegramTokenEnc,
+		GroupChatID:    s.telegram.GroupChatID,
+		NotifyGroup:    s.telegram.NotifyGroup,
+		AllowedUserIDs: append([]string(nil), s.telegram.AllowedUserIDs...),
+		BotUsername:    s.telegram.BotUsername,
+		LastUpdateID:   s.telegram.LastUpdateID,
+	}
 	for _, d := range s.devices {
 		pwEnc, err := s.seal(d.Password, aadDeviceSecret)
 		if err != nil {

@@ -147,6 +147,7 @@ func newFakeState() *fakeDeviceState {
 
 type testApp struct {
 	t      *testing.T
+	app    *Server
 	srv    *httptest.Server
 	client *http.Client
 	csrf   string
@@ -173,7 +174,7 @@ func newTestApp(t *testing.T) *testApp {
 	ts := httptest.NewServer(s.Handler())
 	t.Cleanup(ts.Close)
 	jar, _ := cookiejar.New(nil)
-	return &testApp{t: t, srv: ts, client: &http.Client{Jar: jar, Timeout: 10 * time.Second}, dev: dev, st: st}
+	return &testApp{t: t, app: s, srv: ts, client: &http.Client{Jar: jar, Timeout: 10 * time.Second}, dev: dev, st: st}
 }
 
 func (a *testApp) request(method, path string, body any, csrf bool) (int, []byte) {
