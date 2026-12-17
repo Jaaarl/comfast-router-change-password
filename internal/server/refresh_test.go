@@ -1,12 +1,72 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
+	"net/http/cookiejar"
+	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
+
+	"wifirotate/internal/driver"
+	"wifirotate/internal/store"
 )
+
+type countingOtherDriver struct{ opens int32 }
+
+func (d *countingOtherDriver) ID() string   { return "other" }
+func (d *countingOtherDriver) Name() string { return "Other test driver" }
+func (d *countingOtherDriver) Open(context.Context, string, driver.Credentials) (driver.Session, error) {
+	atomic.AddInt32(&d.opens, 1)
+	return nil, errors.New("other: not this router")
+}
+
+func TestRefreshUsesSavedDriverInsteadOfAutoDetection(t *testing.T) {
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	devState := newFakeState()
+	other := &countingOtherDriver{}
+	reg := driver.NewRegistry()
+	reg.Register(other)
+	reg.Register(&fakeDriver{dev: devState})
+	s := New(st, reg)
+	s.initialDelay = 10 * time.Millisecond
+	s.pollInterval = 15 * time.Millisecond
+	s.stabilityInterval = 30 * time.Millisecond
+	s.verifyTimeout = 800 * time.Millisecond
+	s.openTimeout = 2 * time.Second
+	s.callTimeout = 2 * time.Second
+	ts := httptest.NewServer(s.Handler())
+	t.Cleanup(ts.Close)
+	jar, _ := cookiejar.New(nil)
+	a := &testApp{t: t, app: s, srv: ts, client: &http.Client{Jar: jar, Timeout: 10 * time.Second}, dev: devState, st: st}
+
+	devID := a.setupAndAddDevice()
+	// Adding a new device still uses auto-detection (other driver first).
+	if got := atomic.LoadInt32(&other.opens); got != 1 {
+		t.Fatalf("add device auto-detection opens = %d, want 1", got)
+	}
+	beforeOpens := atomic.LoadInt32(&other.opens)
+	out := a.doJSON("POST", "/api/devices/refresh-all", map[string]any{}, true, http.StatusOK)
+	if out["failed"] != float64(0) {
+		t.Fatalf("refresh-all failed: %+v", out)
+	}
+	if got := atomic.LoadInt32(&other.opens); got != beforeOpens {
+		t.Fatalf("refresh-all auto-detected instead of using saved driver: other opens %d -> %d", beforeOpens, got)
+	}
+	if code, raw := a.request("POST", "/api/devices/"+devID+"/refresh", map[string]any{}, true); code != http.StatusOK {
+		t.Fatalf("single refresh failed: status %d body=%s", code, raw)
+	}
+	if got := atomic.LoadInt32(&other.opens); got != beforeOpens {
+		t.Fatalf("single refresh auto-detected instead of using saved driver: other opens %d -> %d", beforeOpens, got)
+	}
+}
 
 func TestRefreshAllDevicesAPI(t *testing.T) {
 	a := newTestApp(t)

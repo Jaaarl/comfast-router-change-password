@@ -59,7 +59,11 @@ func (s *Server) refreshDevice(ctx context.Context, dev store.Device) (store.Dev
 	}
 	probeCtx, cancel := context.WithTimeout(ctx, s.openTimeout+s.callTimeout+5*time.Second)
 	defer cancel()
-	fresh, err := s.probeDevice(probeCtx, dev.BaseURL, dev.Username, dev.Password, "")
+	// Always use the driver already identified when the device was added;
+	// auto-detection is only for adding new devices. Re-running COMFAST
+	// detection against a saved TP-Link router is unnecessary and can upset
+	// the router's busy single-session web server.
+	fresh, err := s.probeDevice(probeCtx, dev.BaseURL, dev.Username, dev.Password, dev.DriverID)
 	if err != nil {
 		msg := err.Error()
 		if ctx.Err() != nil {

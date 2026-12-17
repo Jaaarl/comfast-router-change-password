@@ -18,6 +18,7 @@ import (
 	"fmt"
 	"io"
 	"math/big"
+	"net"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -86,6 +87,80 @@ func (d *Driver) ID() string { return DriverID }
 
 func (d *Driver) Name() string { return "TP-Link Archer A6 V4" }
 
+// Retry backoffs for read-only operations. The router's web server
+// occasionally answers HTTP 408 (busy/timeout) while it is finishing another
+// admin session or restarting its web service; retrying avoids a failed
+// refresh. Writes are never auto-retried here because they are not idempotent.
+var (
+	loginRetryDelays = []time.Duration{300 * time.Millisecond, 700 * time.Millisecond, 1500 * time.Millisecond, 3000 * time.Millisecond}
+	readRetryDelays  = []time.Duration{250 * time.Millisecond, 600 * time.Millisecond, 1200 * time.Millisecond, 2500 * time.Millisecond}
+)
+
+type transientRouterError struct{ err error }
+
+func (e *transientRouterError) Error() string   { return e.err.Error() }
+func (e *transientRouterError) Unwrap() error   { return e.err }
+func (e *transientRouterError) Transient() bool { return true }
+
+func asTransient(err error) error {
+	if err == nil {
+		return nil
+	}
+	return &transientRouterError{err: err}
+}
+
+func isTransientRouterError(err error) bool {
+	var t interface{ Transient() bool }
+	return errors.As(err, &t) && t.Transient()
+}
+
+func isTransientHTTPStatus(status int) bool {
+	return status == http.StatusRequestTimeout ||
+		status == http.StatusTooEarly ||
+		status == http.StatusTooManyRequests ||
+		status >= 500
+}
+
+func isTransientNetworkError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return true
+	}
+	var ne net.Error
+	return errors.As(err, &ne) && ne.Timeout()
+}
+
+func transientStatusError(status int, what string) error {
+	detail := "router is temporarily busy"
+	switch status {
+	case http.StatusRequestTimeout:
+		detail = "router is busy or timed out"
+	case http.StatusTooManyRequests:
+		detail = "router is rate-limiting requests"
+	}
+	return asTransient(fmt.Errorf("%s during %s (HTTP %d); close the Archer A6 web UI/Tether app, wait a moment, and try again", detail, what, status))
+}
+
+func maybeTransientNet(err error) error {
+	if isTransientNetworkError(err) {
+		return asTransient(err)
+	}
+	return err
+}
+
+func waitRetry(ctx context.Context, d time.Duration) bool {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-t.C:
+		return true
+	}
+}
+
 func (d *Driver) Open(ctx context.Context, baseURL string, creds driver.Credentials) (driver.Session, error) {
 	base := strings.TrimRight(strings.TrimSpace(baseURL), "/")
 	if base == "" {
@@ -94,6 +169,29 @@ func (d *Driver) Open(ctx context.Context, baseURL string, creds driver.Credenti
 	if creds.Password == "" {
 		return nil, errors.New("router admin password is required")
 	}
+	var lastErr error
+	for attempt := 0; attempt <= len(loginRetryDelays); attempt++ {
+		if attempt > 0 {
+			if ctx.Err() != nil {
+				return nil, lastErr
+			}
+			if !waitRetry(ctx, loginRetryDelays[attempt-1]) {
+				return nil, lastErr
+			}
+		}
+		sess, err := d.openOnce(ctx, base, creds)
+		if err == nil {
+			return sess, nil
+		}
+		lastErr = err
+		if !isTransientRouterError(err) || ctx.Err() != nil {
+			return nil, err
+		}
+	}
+	return nil, lastErr
+}
+
+func (d *Driver) openOnce(ctx context.Context, base string, creds driver.Credentials) (driver.Session, error) {
 	tr := &http.Transport{
 		Proxy:               nil, // management traffic must go directly to the LAN device
 		MaxIdleConns:        4,
@@ -391,13 +489,16 @@ func (s *session) login(ctx context.Context) error {
 	// 1. Unauthenticated loginCheck returns the per-login challenge key and alphabet.
 	status, raw, err := s.httpPost(ctx, "/?code=2&asyn=1", "loginCheck")
 	if err != nil {
-		return fmt.Errorf("cannot reach router: %w", err)
+		return fmt.Errorf("cannot reach router: %w", maybeTransientNet(err))
 	}
 	if status == http.StatusOK {
 		// Already authenticated sessions are not used; a challenge is required.
 		return errors.New("router did not return a login challenge")
 	}
 	if status != http.StatusUnauthorized {
+		if isTransientHTTPStatus(status) {
+			return transientStatusError(status, "login")
+		}
 		return fmt.Errorf("router does not expose the supported TP-Link Archer A6 login API (HTTP %d)", status)
 	}
 	lines := splitLines(string(raw))
@@ -412,9 +513,12 @@ func (s *session) login(ctx context.Context) error {
 	// 2. Fetch the RSA public key (ee, nn) and sequence used to sign requests.
 	status, raw, err = s.httpPost(ctx, "/?code=16&asyn=0", "get")
 	if err != nil {
-		return fmt.Errorf("cannot reach router: %w", err)
+		return fmt.Errorf("cannot reach router: %w", maybeTransientNet(err))
 	}
 	if status != http.StatusOK {
+		if isTransientHTTPStatus(status) {
+			return transientStatusError(status, "key exchange")
+		}
 		return fmt.Errorf("router rejected key exchange (HTTP %d)", status)
 	}
 	lines = splitLines(string(raw))
@@ -446,9 +550,12 @@ func (s *session) login(ctx context.Context) error {
 	// 3. Log in with the obfuscated password token.
 	status, raw, err = s.httpPost(ctx, "/?code=7&asyn=0&id="+encID, "")
 	if err != nil {
-		return fmt.Errorf("login request failed: %w", err)
+		return fmt.Errorf("login request failed: %w", maybeTransientNet(err))
 	}
 	if status != http.StatusOK {
+		if isTransientHTTPStatus(status) {
+			return transientStatusError(status, "login")
+		}
 		if status == http.StatusUnauthorized || status == http.StatusForbidden {
 			return errors.New("login failed: incorrect router admin password (or login is temporarily locked)")
 		}
@@ -474,9 +581,12 @@ func (s *session) login(ctx context.Context) error {
 	}
 	status, raw, err = s.httpPost(ctx, "/?code=16&asyn=0&id="+encID, "set "+encAES)
 	if err != nil {
-		return fmt.Errorf("session key exchange failed: %w", err)
+		return fmt.Errorf("session key exchange failed: %w", maybeTransientNet(err))
 	}
 	if status != http.StatusOK {
+		if isTransientHTTPStatus(status) {
+			return transientStatusError(status, "session key exchange")
+		}
 		return fmt.Errorf("router rejected session key (HTTP %d)", status)
 	}
 	if code, err := parseErrorCode(string(raw)); err != nil || code != 0 {
@@ -487,9 +597,12 @@ func (s *session) login(ctx context.Context) error {
 	// 5. Confirm the authenticated session is usable.
 	status, raw, err = s.httpPost(ctx, "/?code=7&asyn=1&id="+encID, "")
 	if err != nil {
-		return fmt.Errorf("session verification failed: %w", err)
+		return fmt.Errorf("session verification failed: %w", maybeTransientNet(err))
 	}
 	if status != http.StatusOK {
+		if isTransientHTTPStatus(status) {
+			return transientStatusError(status, "session verification")
+		}
 		return fmt.Errorf("session verification failed (HTTP %d)", status)
 	}
 	if code, err := parseErrorCode(string(raw)); err != nil || code != 0 {
@@ -535,10 +648,10 @@ func (s *session) rpc(ctx context.Context, code, asyn int, plaintext string) (st
 	path := fmt.Sprintf("/?code=%d&asyn=%d&id=%s", code, asyn, encodeURIComponent(s.token))
 	status, raw, err := s.httpPost(ctx, path, body)
 	if err != nil {
-		return "", true, fmt.Errorf("router request failed: %w", err)
+		return "", true, fmt.Errorf("router request failed: %w", maybeTransientNet(err))
 	}
-	if status >= 500 || status == http.StatusRequestTimeout {
-		return "", true, fmt.Errorf("router returned HTTP %d", status)
+	if isTransientHTTPStatus(status) {
+		return "", true, transientStatusError(status, "WiFi request")
 	}
 	if status == http.StatusUnauthorized {
 		return "", false, errors.New("router session is not authorized (HTTP 401)")
@@ -562,6 +675,30 @@ func (s *session) rpc(ctx context.Context, code, asyn int, plaintext string) (st
 		return "", false, fmt.Errorf("router returned error code %d", errCode)
 	}
 	return data, false, nil
+}
+
+// rpcRead retries an idempotent read when the router web server transiently
+// answers HTTP 408/429/5xx or drops/times out the connection. Writes use rpc
+// directly so they are never automatically repeated.
+func (s *session) rpcRead(ctx context.Context, code, asyn int, plaintext string) (string, bool, error) {
+	var lastErr error
+	var lastUncertain bool
+	for attempt := 0; attempt <= len(readRetryDelays); attempt++ {
+		if attempt > 0 {
+			if ctx.Err() != nil || !waitRetry(ctx, readRetryDelays[attempt-1]) {
+				return "", true, lastErr
+			}
+		}
+		data, uncertain, err := s.rpc(ctx, code, asyn, plaintext)
+		if err == nil {
+			return data, uncertain, nil
+		}
+		lastErr, lastUncertain = err, uncertain
+		if !isTransientRouterError(err) || ctx.Err() != nil {
+			return "", uncertain, err
+		}
+	}
+	return "", lastUncertain, lastErr
 }
 
 func (s *session) bestEffortLogout() {
@@ -762,7 +899,7 @@ func (s *session) readWifi(ctx context.Context) (*wifiState, error) {
 			parts = append(parts, def.BasicKey)
 		}
 	}
-	data, _, err := s.rpc(ctx, codeRead, 1, strings.Join(parts, "#"))
+	data, _, err := s.rpcRead(ctx, codeRead, 1, strings.Join(parts, "#"))
 	if err != nil {
 		return nil, err
 	}
