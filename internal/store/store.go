@@ -324,13 +324,15 @@ func (s *Store) loadDisk(ds *diskStore) error {
 		}
 	}
 	s.telegram = TelegramSettings{
-		Enabled:        ds.Telegram.Enabled,
-		BotToken:       token,
-		GroupChatID:    ds.Telegram.GroupChatID,
-		NotifyGroup:    ds.Telegram.NotifyGroup,
-		AllowedUserIDs: append([]string(nil), ds.Telegram.AllowedUserIDs...),
-		BotUsername:    ds.Telegram.BotUsername,
-		LastUpdateID:   ds.Telegram.LastUpdateID,
+		Enabled:              ds.Telegram.Enabled,
+		BotToken:             token,
+		GroupChatID:          ds.Telegram.GroupChatID,
+		NotifyGroup:          ds.Telegram.NotifyGroup,
+		AllowedUserIDs:       append([]string(nil), ds.Telegram.AllowedUserIDs...),
+		BotUsername:          ds.Telegram.BotUsername,
+		LastUpdateID:         ds.Telegram.LastUpdateID,
+		LastGroupMessageID:   ds.Telegram.LastGroupMessageID,
+		LastGroupMessageChat: ds.Telegram.LastGroupMessageChat,
 	}
 	return nil
 }
@@ -342,13 +344,15 @@ func (s *Store) persistLocked() error {
 		return err
 	}
 	ds.Telegram = diskTelegram{
-		Enabled:        s.telegram.Enabled,
-		BotTokenEnc:    telegramTokenEnc,
-		GroupChatID:    s.telegram.GroupChatID,
-		NotifyGroup:    s.telegram.NotifyGroup,
-		AllowedUserIDs: append([]string(nil), s.telegram.AllowedUserIDs...),
-		BotUsername:    s.telegram.BotUsername,
-		LastUpdateID:   s.telegram.LastUpdateID,
+		Enabled:              s.telegram.Enabled,
+		BotTokenEnc:          telegramTokenEnc,
+		GroupChatID:          s.telegram.GroupChatID,
+		NotifyGroup:          s.telegram.NotifyGroup,
+		AllowedUserIDs:       append([]string(nil), s.telegram.AllowedUserIDs...),
+		BotUsername:          s.telegram.BotUsername,
+		LastUpdateID:         s.telegram.LastUpdateID,
+		LastGroupMessageID:   s.telegram.LastGroupMessageID,
+		LastGroupMessageChat: s.telegram.LastGroupMessageChat,
 	}
 	for _, d := range s.devices {
 		pwEnc, err := s.seal(d.Password, aadDeviceSecret)

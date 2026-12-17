@@ -3,23 +3,27 @@ package store
 // TelegramSettings holds the encrypted-at-rest Telegram bot configuration.
 // BotToken is never serialized directly (the store encrypts it separately).
 type TelegramSettings struct {
-	Enabled        bool     `json:"enabled"`
-	BotToken       string   `json:"-"`
-	GroupChatID    string   `json:"group_chat_id,omitempty"`
-	NotifyGroup    bool     `json:"notify_group"`
-	AllowedUserIDs []string `json:"allowed_user_ids,omitempty"`
-	BotUsername    string   `json:"bot_username,omitempty"`
-	LastUpdateID   int64    `json:"last_update_id,omitempty"`
+	Enabled              bool     `json:"enabled"`
+	BotToken             string   `json:"-"`
+	GroupChatID          string   `json:"group_chat_id,omitempty"`
+	NotifyGroup          bool     `json:"notify_group"`
+	AllowedUserIDs       []string `json:"allowed_user_ids,omitempty"`
+	BotUsername          string   `json:"bot_username,omitempty"`
+	LastUpdateID         int64    `json:"last_update_id,omitempty"`
+	LastGroupMessageID   int64    `json:"last_group_message_id,omitempty"`
+	LastGroupMessageChat string   `json:"last_group_message_chat_id,omitempty"`
 }
 
 type diskTelegram struct {
-	Enabled        bool     `json:"enabled"`
-	BotTokenEnc    string   `json:"bot_token_enc,omitempty"`
-	GroupChatID    string   `json:"group_chat_id,omitempty"`
-	NotifyGroup    bool     `json:"notify_group"`
-	AllowedUserIDs []string `json:"allowed_user_ids,omitempty"`
-	BotUsername    string   `json:"bot_username,omitempty"`
-	LastUpdateID   int64    `json:"last_update_id,omitempty"`
+	Enabled              bool     `json:"enabled"`
+	BotTokenEnc          string   `json:"bot_token_enc,omitempty"`
+	GroupChatID          string   `json:"group_chat_id,omitempty"`
+	NotifyGroup          bool     `json:"notify_group"`
+	AllowedUserIDs       []string `json:"allowed_user_ids,omitempty"`
+	BotUsername          string   `json:"bot_username,omitempty"`
+	LastUpdateID         int64    `json:"last_update_id,omitempty"`
+	LastGroupMessageID   int64    `json:"last_group_message_id,omitempty"`
+	LastGroupMessageChat string   `json:"last_group_message_chat_id,omitempty"`
 }
 
 func cloneTelegram(t TelegramSettings) TelegramSettings {
@@ -50,8 +54,12 @@ func (s *Store) SaveTelegramSettings(cfg TelegramSettings) error {
 	if tokenChanged {
 		cfg.BotUsername = ""
 		cfg.LastUpdateID = 0
+		cfg.LastGroupMessageID = 0
+		cfg.LastGroupMessageChat = ""
 	} else {
 		cfg.LastUpdateID = prev.LastUpdateID
+		cfg.LastGroupMessageID = prev.LastGroupMessageID
+		cfg.LastGroupMessageChat = prev.LastGroupMessageChat
 		if cfg.BotUsername == "" {
 			cfg.BotUsername = prev.BotUsername
 		}
@@ -94,6 +102,26 @@ func (s *Store) AdvanceTelegramUpdateID(id int64) error {
 	s.telegram.LastUpdateID = id
 	if err := s.persistLocked(); err != nil {
 		s.telegram.LastUpdateID = old
+		return err
+	}
+	return nil
+}
+
+// SetTelegramLastGroupMessage remembers the latest password-bearing group
+// notification so the next one can delete its predecessor.
+func (s *Store) SetTelegramLastGroupMessage(chatID string, messageID int64) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.telegram.LastGroupMessageID == messageID && s.telegram.LastGroupMessageChat == chatID {
+		return nil
+	}
+	oldID := s.telegram.LastGroupMessageID
+	oldChat := s.telegram.LastGroupMessageChat
+	s.telegram.LastGroupMessageID = messageID
+	s.telegram.LastGroupMessageChat = chatID
+	if err := s.persistLocked(); err != nil {
+		s.telegram.LastGroupMessageID = oldID
+		s.telegram.LastGroupMessageChat = oldChat
 		return err
 	}
 	return nil

@@ -139,14 +139,20 @@ func (c *tgClient) getUpdates(ctx context.Context, offset int64, timeoutSec int)
 	return updates, nil
 }
 
-func (c *tgClient) sendMessage(ctx context.Context, chatID any, htmlText string) error {
+func (c *tgClient) sendMessage(ctx context.Context, chatID any, htmlText string) (int64, error) {
 	params := map[string]any{
 		"chat_id":                  chatID,
 		"text":                     htmlText,
 		"parse_mode":               "HTML",
 		"disable_web_page_preview": true,
 	}
-	return c.call(ctx, "sendMessage", params, nil)
+	var res struct {
+		MessageID int64 `json:"message_id"`
+	}
+	if err := c.call(ctx, "sendMessage", params, &res); err != nil {
+		return 0, err
+	}
+	return res.MessageID, nil
 }
 
 func (c *tgClient) deleteMessage(ctx context.Context, chatID any, messageID int64) error {
@@ -401,6 +407,20 @@ func (t *telegramService) notifyLoop(ctx context.Context) {
 	}
 }
 
+func jobNotificationHasPasswords(job store.Job) bool {
+	for _, res := range job.Devices {
+		if res.Status != "success" && res.Status != "unverified" {
+			continue
+		}
+		for _, c := range res.Changes {
+			if c.NewKey != "" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func (t *telegramService) sendJobNotification(job store.Job) {
 	cfg := t.srv.store.GetTelegramSettings()
 	if !cfg.Enabled || !cfg.NotifyGroup || strings.TrimSpace(cfg.BotToken) == "" || strings.TrimSpace(cfg.GroupChatID) == "" {
@@ -411,10 +431,28 @@ func (t *telegramService) sendJobNotification(job store.Job) {
 		return
 	}
 	client := newTGClient(t.apiBase, cfg.BotToken, t.httpClient)
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
 	defer cancel()
-	if err := client.sendMessage(ctx, telegramChatIDValue(cfg.GroupChatID), msg); err != nil {
+	chatIDValue := telegramChatIDValue(cfg.GroupChatID)
+	newMessageID, err := client.sendMessage(ctx, chatIDValue, msg)
+	if err != nil {
 		log.Printf("telegram group notification failed: %s", sanitizeTelegramError(err, cfg.BotToken))
+		return
+	}
+	// Only password-bearing notifications replace the previous group message;
+	// a failed-job notice must not delete the last known working password.
+	if !jobNotificationHasPasswords(job) {
+		return
+	}
+	if cfg.LastGroupMessageID > 0 && cfg.LastGroupMessageChat == cfg.GroupChatID {
+		if err := client.deleteMessage(ctx, chatIDValue, cfg.LastGroupMessageID); err != nil {
+			log.Printf("telegram previous group notification delete failed: %s", sanitizeTelegramError(err, cfg.BotToken))
+		}
+	}
+	if newMessageID > 0 {
+		if err := t.srv.store.SetTelegramLastGroupMessage(cfg.GroupChatID, newMessageID); err != nil {
+			log.Printf("telegram previous group message could not be saved: %v", err)
+		}
 	}
 }
 
@@ -459,11 +497,46 @@ func formatJobNotification(job store.Job) string {
 			lines = append(lines, "  "+html.EscapeString(res.Message))
 		}
 		if res.Status == "success" || res.Status == "unverified" {
+			// Merge bands that share the same SSID and password (for example
+			// Smart Connect host 2.4 GHz + 5 GHz) into one row so the password
+			// is printed once. Changes with different passwords stay separate.
+			type groupedChangeRow struct {
+				SSID  string
+				Key   string
+				Bands []string
+			}
+			var rows []groupedChangeRow
+			rowIndex := make(map[string]int)
 			for _, c := range res.Changes {
 				if c.NewKey == "" {
 					continue
 				}
-				detail := "  " + html.EscapeString(c.Band) + " | " + html.EscapeString(c.SSID) + " | " + keyLabel + ": <code>" + html.EscapeString(c.NewKey) + "</code>"
+				groupKey := c.SSID + "\x00" + c.NewKey
+				idx, ok := rowIndex[groupKey]
+				if !ok {
+					idx = len(rows)
+					rowIndex[groupKey] = idx
+					rows = append(rows, groupedChangeRow{SSID: c.SSID, Key: c.NewKey})
+				}
+				if c.Band != "" {
+					seenBand := false
+					for _, b := range rows[idx].Bands {
+						if b == c.Band {
+							seenBand = true
+							break
+						}
+					}
+					if !seenBand {
+						rows[idx].Bands = append(rows[idx].Bands, c.Band)
+					}
+				}
+			}
+			for _, row := range rows {
+				detail := "  "
+				if len(row.Bands) > 0 {
+					detail += html.EscapeString(strings.Join(row.Bands, " + ")) + " | "
+				}
+				detail += html.EscapeString(row.SSID) + " | " + keyLabel + ": <code>" + html.EscapeString(row.Key) + "</code>"
 				if res.Status == "unverified" {
 					detail += " (unverified)"
 				}
@@ -547,7 +620,7 @@ func telegramUserAllowed(cfg store.TelegramSettings, userID int64) bool {
 func (t *telegramService) reply(client *tgClient, chatID int64, text string) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	if err := client.sendMessage(ctx, chatID, text); err != nil {
+	if _, err := client.sendMessage(ctx, chatID, text); err != nil {
 		log.Printf("telegram reply failed: %s", sanitizeTelegramError(err, client.token))
 	}
 }
@@ -1214,7 +1287,7 @@ func (s *Server) handleTestTelegram(w http.ResponseWriter, r *http.Request, _ se
 		return
 	}
 	msg := "<b>WiFi Rotator test message</b>\nTelegram group notifications are connected. New WiFi passwords from future jobs will be posted only to this configured group."
-	if err := client.sendMessage(ctx, telegramChatIDValue(cfg.GroupChatID), msg); err != nil {
+	if _, err := client.sendMessage(ctx, telegramChatIDValue(cfg.GroupChatID), msg); err != nil {
 		writeError(w, http.StatusBadGateway, "Could not send test message to the group. Make sure the bot is a member of that group and the chat ID is correct. Details: "+sanitizeTelegramError(err, cfg.BotToken))
 		return
 	}

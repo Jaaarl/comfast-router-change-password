@@ -24,6 +24,7 @@ const (
 )
 
 type fakeTGSent struct {
+	MessageID int64
 	ChatID    string
 	Text      string
 	ParseMode string
@@ -41,6 +42,7 @@ type fakeTelegramAPI struct {
 
 	mu             sync.Mutex
 	username       string
+	nextMessageID  int64
 	messages       []fakeTGSent
 	deletes        []fakeTGDelete
 	getMeCalls     int
@@ -131,10 +133,12 @@ func (f *fakeTelegramAPI) handle(w http.ResponseWriter, r *http.Request) {
 			fakeTGJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error_code": 400, "description": desc})
 			return
 		}
-		f.messages = append(f.messages, fakeTGSent{ChatID: chatID, Text: req.Text, ParseMode: req.ParseMode})
+		f.nextMessageID++
+		msgID := f.nextMessageID
+		f.messages = append(f.messages, fakeTGSent{MessageID: msgID, ChatID: chatID, Text: req.Text, ParseMode: req.ParseMode})
 		f.mu.Unlock()
 		fakeTGJSON(w, http.StatusOK, map[string]any{"ok": true, "result": map[string]any{
-			"message_id": 1, "date": time.Now().Unix(), "text": "sent",
+			"message_id": msgID, "date": time.Now().Unix(), "text": "sent",
 			"chat": map[string]any{"id": chatID, "type": "private"},
 		}})
 	case "deleteMessage":
@@ -637,10 +641,27 @@ func TestTelegramNotifiesGroupForWebChangeAndRollback(t *testing.T) {
 		}
 		return false
 	})
+	waitStoredGroupMessage := func(wantID int64) {
+		t.Helper()
+		deadline := time.Now().Add(2 * time.Second)
+		for {
+			cfg := a.st.GetTelegramSettings()
+			if cfg.LastGroupMessageID == wantID && cfg.LastGroupMessageChat == testTelegramGroup {
+				return
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("stored last group message = %d chat %q, want %d chat %q", cfg.LastGroupMessageID, cfg.LastGroupMessageChat, wantID, testTelegramGroup)
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+	}
+
 	changeCount := 0
+	var changeMsgID int64
 	for _, m := range tg.snapshot() {
 		if strings.Contains(m.Text, "WebNotifyPass1") {
 			changeCount++
+			changeMsgID = m.MessageID
 			if m.ChatID != testTelegramGroup {
 				t.Errorf("web-change password leaked outside group (chat %s): %s", m.ChatID, m.Text)
 			}
@@ -659,6 +680,12 @@ func TestTelegramNotifiesGroupForWebChangeAndRollback(t *testing.T) {
 	if changeCount != 1 {
 		t.Fatalf("expected web-change password in exactly 1 message, got %d: %+v", changeCount, tg.snapshot())
 	}
+	waitStoredGroupMessage(changeMsgID)
+	for _, d := range tg.deleteSnapshot() {
+		if d.ChatID == testTelegramGroup {
+			t.Fatalf("first password notification unexpectedly deleted a group message: %+v", d)
+		}
+	}
 
 	// Rollback posts the restored password only to the group, never the
 	// password being rolled back.
@@ -676,8 +703,10 @@ func TestTelegramNotifiesGroupForWebChangeAndRollback(t *testing.T) {
 		return false
 	})
 	restoredCount := 0
+	var rollbackMsgID int64
 	for _, m := range msgs {
 		if strings.Contains(m.Text, "WiFi password rollback") {
+			rollbackMsgID = m.MessageID
 			if !strings.Contains(m.Text, "Restored password") || !strings.Contains(m.Text, "<code>old-wifi-key</code>") {
 				t.Errorf("rollback notification missing restored password details: %s", m.Text)
 			}
@@ -694,6 +723,39 @@ func TestTelegramNotifiesGroupForWebChangeAndRollback(t *testing.T) {
 	}
 	if restoredCount != 1 {
 		t.Fatalf("expected restored password in exactly 1 message, got %d", restoredCount)
+	}
+	waitStoredGroupMessage(rollbackMsgID)
+	deletedPrevious := false
+	for _, d := range tg.deleteSnapshot() {
+		if d.ChatID == testTelegramGroup && d.MessageID == changeMsgID {
+			deletedPrevious = true
+		}
+	}
+	if !deletedPrevious {
+		t.Fatalf("new password notification did not delete previous group message %d: %+v", changeMsgID, tg.deleteSnapshot())
+	}
+
+	// A failed-job notice has no password, so it must not delete the last
+	// working password message or replace the tracked message ID.
+	failedJob := store.Job{
+		Kind: "change", Status: "failed",
+		Devices: []store.DeviceResult{{DeviceName: "Dead AP", Status: "failed", Message: "offline"}},
+	}
+	deletesBeforeFailed := len(tg.deleteSnapshot())
+	a.app.telegram.sendJobNotification(failedJob)
+	tg.waitFor(4*time.Second, "failed job notification", func(msgs []fakeTGSent) bool {
+		for _, m := range msgs {
+			if m.ChatID == testTelegramGroup && strings.Contains(m.Text, "Dead AP") && strings.Contains(m.Text, "offline") {
+				return true
+			}
+		}
+		return false
+	})
+	if got := len(tg.deleteSnapshot()); got != deletesBeforeFailed {
+		t.Fatalf("failed-job notification deleted a previous message: deletes=%+v", tg.deleteSnapshot())
+	}
+	if cfg := a.st.GetTelegramSettings(); cfg.LastGroupMessageID != rollbackMsgID {
+		t.Fatalf("failed-job notice replaced tracked password message ID: got %d want %d", cfg.LastGroupMessageID, rollbackMsgID)
 	}
 	a.dev.mu.Lock()
 	var hostKey, guestKey string
@@ -878,6 +940,52 @@ func TestTelegramJobNotificationFormatting(t *testing.T) {
 	}
 	if strings.Contains(msg, "ShouldNotLeak") {
 		t.Fatalf("failed device password must not be included:\n%s", msg)
+	}
+
+	// Same SSID + same password across 2.4 GHz and 5 GHz prints one merged
+	// row; different passwords stay on separate rows.
+	grouped := store.Job{
+		Kind: "change", Status: "success",
+		Devices: []store.DeviceResult{{
+			DeviceName: "AP", Status: "success",
+			Changes: []driver.KeyChange{
+				{Band: "2.4 GHz", SSID: "HomeNet", OldKey: "old", NewKey: "SharedPass1"},
+				{Band: "5 GHz", SSID: "HomeNet", OldKey: "old", NewKey: "SharedPass1"},
+				{Band: "2.4 GHz", SSID: "GuestNet", OldKey: "old", NewKey: "SharedPass1"},
+				{Band: "5 GHz", SSID: "GuestNet", OldKey: "old", NewKey: "SharedPass1"},
+				{Band: "2.4 GHz", SSID: "Split", OldKey: "old", NewKey: "KeyA1"},
+				{Band: "5 GHz", SSID: "Split", OldKey: "old", NewKey: "KeyB2"},
+			},
+		}},
+	}
+	groupedMsg := formatJobNotification(grouped)
+	for _, want := range []string{
+		"2.4 GHz + 5 GHz | HomeNet | New password: <code>SharedPass1</code>",
+		"2.4 GHz + 5 GHz | GuestNet | New password: <code>SharedPass1</code>",
+		"2.4 GHz | Split | New password: <code>KeyA1</code>",
+		"5 GHz | Split | New password: <code>KeyB2</code>",
+	} {
+		if !strings.Contains(groupedMsg, want) {
+			t.Errorf("grouped notification missing %q:\n%s", want, groupedMsg)
+		}
+	}
+	rowCount := func(needle string) int {
+		n := 0
+		for _, line := range strings.Split(groupedMsg, "\n") {
+			if strings.Contains(line, needle) {
+				n++
+			}
+		}
+		return n
+	}
+	if got := rowCount("| HomeNet |"); got != 1 {
+		t.Errorf("HomeNet printed in %d rows, want 1:\n%s", got, groupedMsg)
+	}
+	if got := rowCount("| GuestNet |"); got != 1 {
+		t.Errorf("GuestNet printed in %d rows, want 1:\n%s", got, groupedMsg)
+	}
+	if got := rowCount("| Split |"); got != 2 {
+		t.Errorf("Split with different passwords printed in %d rows, want 2:\n%s", got, groupedMsg)
 	}
 
 	// Very large jobs are truncated below Telegram's 4096-character limit.

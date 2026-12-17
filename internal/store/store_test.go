@@ -132,6 +132,9 @@ func TestTelegramSettingsEncryptionAndRuntime(t *testing.T) {
 	if err := s.AdvanceTelegramUpdateID(400); err != nil {
 		t.Fatalf("Advance backwards: %v", err)
 	}
+	if err := s.SetTelegramLastGroupMessage("-1001234567890", 777); err != nil {
+		t.Fatalf("SetTelegramLastGroupMessage: %v", err)
+	}
 
 	// Blank token keeps the saved token and runtime state.
 	if err := s.SaveTelegramSettings(TelegramSettings{
@@ -140,7 +143,7 @@ func TestTelegramSettingsEncryptionAndRuntime(t *testing.T) {
 		t.Fatalf("save with blank token: %v", err)
 	}
 	got = s.GetTelegramSettings()
-	if got.BotToken != token || got.BotUsername != "test_bot" || got.LastUpdateID != 500 || got.GroupChatID != "-100999" {
+	if got.BotToken != token || got.BotUsername != "test_bot" || got.LastUpdateID != 500 || got.GroupChatID != "-100999" || got.LastGroupMessageID != 777 || got.LastGroupMessageChat != "-1001234567890" {
 		t.Fatalf("blank-token save changed token/runtime: %+v", got)
 	}
 
@@ -150,7 +153,7 @@ func TestTelegramSettingsEncryptionAndRuntime(t *testing.T) {
 		t.Fatalf("reopen: %v", err)
 	}
 	got = s2.GetTelegramSettings()
-	if got.BotToken != token || got.BotUsername != "test_bot" || got.LastUpdateID != 500 || len(got.AllowedUserIDs) != 1 || got.AllowedUserIDs[0] != "333" {
+	if got.BotToken != token || got.BotUsername != "test_bot" || got.LastUpdateID != 500 || len(got.AllowedUserIDs) != 1 || got.AllowedUserIDs[0] != "333" || got.LastGroupMessageID != 777 || got.LastGroupMessageChat != "-1001234567890" {
 		t.Fatalf("reloaded Telegram settings mismatch: %+v", got)
 	}
 
@@ -160,7 +163,7 @@ func TestTelegramSettingsEncryptionAndRuntime(t *testing.T) {
 		t.Fatalf("change token: %v", err)
 	}
 	got = s2.GetTelegramSettings()
-	if got.BotToken != newToken || got.BotUsername != "" || got.LastUpdateID != 0 {
+	if got.BotToken != newToken || got.BotUsername != "" || got.LastUpdateID != 0 || got.LastGroupMessageID != 0 || got.LastGroupMessageChat != "" {
 		t.Fatalf("token change did not reset runtime: %+v", got)
 	}
 }
