@@ -56,6 +56,10 @@ type Config struct {
 	WiFiPassword5G  string
 	Enable2G        bool
 	Enable5G        bool
+	// HostMBSSIDBEnabledZero simulates Archer firmware leaving the host
+	// MBSSID blocks' bEnabled field at 0 while the host WiFi stays enabled
+	// (host enablement comes from bEnable + radio basic bEnabled).
+	HostMBSSIDBEnabledZero bool
 
 	// Guest and IoT BSSIDs default to disabled; tests/CLI can enable them and
 	// override their synthetic SSIDs/keys.
@@ -464,6 +468,10 @@ func (e *Emulator) initBlocksLocked() {
 	}
 	if !e.cfg.Enable5G {
 		e.blocks[basic5G] = replaceField(e.blocks[basic5G], "bEnabled", "bEnabled 0")
+	}
+	if e.cfg.HostMBSSIDBEnabledZero {
+		e.blocks[mbssid2G] = replaceField(e.blocks[mbssid2G], "bEnabled", "bEnabled 0")
+		e.blocks[mbssid5G] = replaceField(e.blocks[mbssid5G], "bEnabled", "bEnabled 0")
 	}
 }
 

@@ -89,6 +89,49 @@ func TestOpenInfoSnapshotSmartConnectOn(t *testing.T) {
 	}
 }
 
+func TestHostEnabledWhenMBSSIDBEnabledIsZero(t *testing.T) {
+	// On real Archer A6 firmware, disabling and re-enabling the router WiFi
+	// can leave the host MBSSID blocks with bEnabled=0 while bEnable=1 and the
+	// radio basic block bEnabled=1 (WiFi is actually on).
+	cfg := baseConfig()
+	cfg.HostMBSSIDBEnabledZero = true
+	cfg.Guest2GEnabled = true
+	env := newTestEnv(t, cfg)
+	s := env.open()
+	defer s.Close(context.Background())
+	ctx := context.Background()
+
+	snap, err := s.Snapshot(ctx)
+	if err != nil {
+		t.Fatalf("Snapshot: %v", err)
+	}
+	host2, host5 := snap.Interfaces[0], snap.Interfaces[1]
+	if !host2.Enabled || !host2.CanChangeKey || !host5.Enabled || !host5.CanChangeKey {
+		t.Fatalf("enabled host WiFi was misread as disabled: 2g=%+v 5g=%+v", host2, host5)
+	}
+	if !snap.Interfaces[2].Enabled || !snap.Interfaces[2].CanChangeKey {
+		t.Fatalf("enabled guest 2.4 GHz was misread as disabled: %+v", snap.Interfaces[2])
+	}
+	if snap.Interfaces[3].Enabled {
+		t.Fatalf("disabled guest 5 GHz (bEnable=0) was misread as enabled: %+v", snap.Interfaces[3])
+	}
+
+	res, err := s.ApplyAPKeys(ctx, map[string]string{"host_2g": newKey, "host_5g": newKey})
+	if err != nil {
+		t.Fatalf("ApplyAPKeys on enabled host with bEnabled=0 failed: %v", err)
+	}
+	if res.Uncertain || len(res.Changes) != 2 {
+		t.Fatalf("unexpected apply result: %+v", res)
+	}
+	snap2, err := s.Snapshot(ctx)
+	if err != nil {
+		t.Fatalf("Snapshot after change: %v", err)
+	}
+	if !snap2.Interfaces[0].Enabled || snap2.Interfaces[0].CurrentKey != newKey || !snap2.Interfaces[1].Enabled || snap2.Interfaces[1].CurrentKey != newKey {
+		t.Fatalf("host state wrong after change: %+v %+v", snap2.Interfaces[0], snap2.Interfaces[1])
+	}
+}
+
 func TestOpenRejectsBadPasswordAndWrongModel(t *testing.T) {
 	env := newTestEnv(t, baseConfig())
 	_, err := env.drv.Open(context.Background(), env.srv.URL, driver.Credentials{Username: "admin", Password: "wrong"})

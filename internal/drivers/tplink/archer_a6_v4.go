@@ -953,10 +953,13 @@ func (s *session) readWifi(ctx context.Context) (*wifiState, error) {
 			MBSSID:       m,
 			Basic:        basic,
 		}
+		// The router web UI determines whether a BSSID is enabled from the
+		// MBSSID block's bEnable field plus the band's radio-level bEnabled
+		// flag. Its MBSSID bEnabled field is not a reliable enable flag:
+		// after disabling and re-enabling the router WiFi on real Archer A6
+		// firmware, host MBSSID blocks keep bEnable=1 and radio bEnabled=1
+		// while MBSSID bEnabled stays 0 even though WiFi is on.
 		enabled := m.Fields["bEnable"] == "1"
-		if v, ok := m.Fields["bEnabled"]; ok && v != "1" {
-			enabled = false
-		}
 		if basic == nil || basic.Fields["bEnabled"] != "1" {
 			enabled = false
 		}
