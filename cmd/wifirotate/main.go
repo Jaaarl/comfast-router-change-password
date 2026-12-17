@@ -14,6 +14,7 @@ import (
 
 	"wifirotate/internal/driver"
 	"wifirotate/internal/drivers/comfast"
+	"wifirotate/internal/drivers/tplink"
 	"wifirotate/internal/server"
 	"wifirotate/internal/store"
 )
@@ -29,6 +30,7 @@ func main() {
 	}
 	reg := driver.NewRegistry()
 	reg.Register(comfast.New())
+	reg.Register(tplink.New())
 
 	srv := &http.Server{
 		Addr:              *addr,

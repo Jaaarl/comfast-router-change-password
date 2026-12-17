@@ -275,6 +275,9 @@ func verifySnapshot(
 	if got.Info.WorkMode != baseline.Info.WorkMode {
 		return false, "work mode changed"
 	}
+	if got.Info.Combined != baseline.Info.Combined {
+		return false, "Smart Connect / unified WiFi mode changed"
+	}
 	if got.Info.UplinkSSID != baseline.Info.UplinkSSID {
 		return false, "uplink SSID changed"
 	}
