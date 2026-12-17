@@ -26,6 +26,11 @@ func main() {
 	smartConnect := flag.Bool("smart-connect", true, "enable Smart Connect (one unified SSID/password for both bands)")
 	enable2g := flag.Bool("enable-2g", true, "enable the 2.4 GHz host network")
 	enable5g := flag.Bool("enable-5g", true, "enable the 5 GHz host network")
+	guest2g := flag.Bool("guest-2g", false, "enable the 2.4 GHz guest network")
+	guest5g := flag.Bool("guest-5g", false, "enable the 5 GHz guest network")
+	guestSSID2g := flag.String("guest-ssid2g", "TestGuest", "2.4 GHz guest SSID")
+	guestSSID5g := flag.String("guest-ssid5g", "TestGuest_5G", "5 GHz guest SSID")
+	guestKey := flag.String("guest-key", "guestpassword", "guest WiFi password")
 	flag.Parse()
 
 	cfg := tplinkemu.Config{
@@ -37,6 +42,12 @@ func main() {
 		WiFiPassword5G: *wifiPassword,
 		Enable2G:       *enable2g,
 		Enable5G:       *enable5g,
+		Guest2GEnabled: *guest2g,
+		Guest5GEnabled: *guest5g,
+		GuestSSID2G:    *guestSSID2g,
+		GuestSSID5G:    *guestSSID5g,
+		GuestKey2G:     *guestKey,
+		GuestKey5G:     *guestKey,
 	}
 	if cfg.SmartConnect {
 		cfg.SSID5G = cfg.SSID2G
@@ -62,12 +73,15 @@ func main() {
 		log.Printf("Management password: %s", cfg.Password)
 		state := emu.State()
 		log.Printf("Smart Connect: %v", state.SmartConnect)
-		for i, b := range state.Bands {
-			band := "2.4 GHz"
-			if i == 1 {
-				band = "5 GHz"
-			}
-			log.Printf("%s: enabled=%v SSID=%q password=%q", band, b.Enabled, b.SSID, b.Key)
+		for _, item := range []struct {
+			label, key string
+		}{
+			{"Host 2.4 GHz", "33|1,1,0"}, {"Host 5 GHz", "33|2,1,0"},
+			{"Guest 2.4 GHz", "33|1,2,0"}, {"Guest 5 GHz", "33|2,2,0"},
+			{"IoT 2.4 GHz", "33|1,9,0"}, {"IoT 5 GHz", "33|2,9,0"},
+		} {
+			b := state.Slots[item.key]
+			log.Printf("%s: enabled=%v SSID=%q password=%q", item.label, b.Enabled, b.SSID, b.Key)
 		}
 		log.Printf("Model: %s %s | Hardware: %s | Firmware: %s", cfg.Model, cfg.ModelVer, cfg.HardwareVersion, cfg.FirmwareVersion)
 		errCh <- srv.ListenAndServe()

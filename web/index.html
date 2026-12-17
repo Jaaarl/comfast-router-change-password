@@ -118,10 +118,24 @@
         <div class="section-head">
           <div>
             <h2 id="change-title">One-click password change</h2>
-            <p class="muted">Enabled, password-protected WiFi APs on selected devices get the new password. Disabled SSIDs, management SSIDs, LAN/WAN and bridge uplink settings are left untouched.</p>
+            <p class="muted">Select the SSID names you want to update on the selected devices. Only checked SSIDs get the new password; unchecked SSIDs, disabled networks, management SSIDs, LAN/WAN and bridge uplink settings are left untouched.</p>
           </div>
         </div>
         <form id="change-form" novalidate>
+          <div class="ssid-picker">
+            <div class="ssid-picker-head">
+              <div>
+                <div class="ssid-picker-title">WiFi networks (SSIDs) to change</div>
+                <p class="muted">Check only the SSID names you want to change. Use <strong>Select all</strong> for every enabled, password-protected SSID on the selected devices.</p>
+              </div>
+              <div class="ssid-picker-actions">
+                <button id="select-all-ssids-btn" class="btn btn-ghost btn-small" type="button">Select all</button>
+                <button id="clear-ssids-btn" class="btn btn-ghost btn-small" type="button">Clear</button>
+              </div>
+            </div>
+            <div id="ssid-list" class="ssid-list"></div>
+            <p id="ssid-empty" class="muted ssid-empty hidden">No enabled, password-protected SSIDs are available on the selected devices.</p>
+          </div>
           <fieldset class="mode-group">
             <legend>New WiFi password</legend>
             <label class="mode-option">
@@ -141,7 +155,7 @@
               <span><strong>Generate one shared password for all devices</strong><small>20 random characters, the same on every selected device.</small></span>
             </label>
           </fieldset>
-          <p class="hint">WiFi clients on the affected SSIDs will disconnect and need the new password. The job can take up to about a minute per device while it restarts its radios and verifies the result.</p>
+          <p class="hint">WiFi clients on the checked SSIDs will disconnect and need the new password. Clients on unchecked SSIDs are not affected. The job can take up to about a minute per device while it restarts its radios and verifies the result.</p>
           <p id="change-error" class="form-error hidden" role="alert"></p>
           <div class="form-actions">
             <button id="change-btn" class="btn btn-primary btn-large" type="submit">Change WiFi passwords</button>

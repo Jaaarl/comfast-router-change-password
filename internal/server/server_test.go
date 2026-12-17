@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/cookiejar"
@@ -417,6 +418,92 @@ func TestPostSaveFlapRequiresStableReadBack(t *testing.T) {
 	}
 	if a.dev.flapOnSnapshot {
 		t.Fatal("fake flap was never triggered")
+	}
+}
+
+func TestSSIDTargetedChangeOnlyTouchesSelectedSSID(t *testing.T) {
+	a := newTestApp(t)
+	a.dev.interfaces = append(a.dev.interfaces, driver.WiFiInterface{
+		ID: "wlan_guest", Radio: "radio0", Band: "2.4 GHz", SSID: "GuestNet",
+		Enabled: true, Security: "psk2", IfName: "wlan_guest", Role: "ap",
+		CanChangeKey: true, CurrentKey: "guest-old-key",
+	})
+	devID := a.setupAndAddDevice()
+	keyByID := func() map[string]string {
+		out := map[string]string{}
+		for _, iface := range a.dev.interfaces {
+			out[iface.ID] = iface.CurrentKey
+		}
+		return out
+	}
+
+	// Empty explicit selection is rejected.
+	a.doJSON("POST", "/api/change", map[string]any{
+		"device_ids": []string{devID}, "mode": "custom", "password": "MangoBerry", "ssids": []string{},
+	}, true, 400)
+
+	// Selecting only GuestNet changes only that interface.
+	out := a.doJSON("POST", "/api/change", map[string]any{
+		"device_ids": []string{devID}, "mode": "custom", "password": "MangoBerry", "ssids": []string{"GuestNet"},
+	}, true, 200)
+	job := out["job"].(map[string]any)
+	if job["status"] != "success" {
+		t.Fatalf("targeted guest change failed: %+v", job)
+	}
+	targets, _ := job["target_ssids"].([]any)
+	if len(targets) != 1 || targets[0] != "GuestNet" {
+		t.Fatalf("job target_ssids not recorded: %+v", job)
+	}
+	res := job["devices"].([]any)[0].(map[string]any)
+	changes := res["changes"].([]any)
+	if len(changes) != 1 || changes[0].(map[string]any)["interface_id"] != "wlan_guest" {
+		t.Fatalf("expected only wlan_guest change, got %+v", changes)
+	}
+	keys := keyByID()
+	if keys["wlan_guest"] != "MangoBerry" || keys["wlan0"] != "old-wifi-key" || keys["wlan8"] != "old-wifi-key" || keys["wlan_admin_2g"] != "admin-key" {
+		t.Fatalf("unselected interfaces changed: %+v", keys)
+	}
+	jobID := job["id"].(string)
+
+	// Rollback restores only the guest network.
+	rb := a.doJSON("POST", "/api/jobs/"+jobID+"/rollback", map[string]any{}, true, 200)
+	if rb["job"].(map[string]any)["status"] != "success" {
+		t.Fatalf("targeted rollback failed: %+v", rb)
+	}
+	keys = keyByID()
+	if keys["wlan_guest"] != "guest-old-key" || keys["wlan0"] != "old-wifi-key" || keys["wlan8"] != "old-wifi-key" {
+		t.Fatalf("targeted rollback wrong: %+v", keys)
+	}
+
+	// Selecting a non-existent SSID fails without touching any interface.
+	before := keyByID()
+	out2 := a.doJSON("POST", "/api/change", map[string]any{
+		"device_ids": []string{devID}, "mode": "custom", "password": "MangoBerry", "ssids": []string{"NoSuchSSID"},
+	}, true, 200)
+	job2 := out2["job"].(map[string]any)
+	if job2["status"] != "failed" {
+		t.Fatalf("expected failed job for unmatched SSID: %+v", job2)
+	}
+	msg, _ := job2["devices"].([]any)[0].(map[string]any)["message"].(string)
+	if !strings.Contains(msg, "selected SSIDs") {
+		t.Fatalf("unexpected unmatched-SSID message: %q", msg)
+	}
+	if fmt.Sprint(keyByID()) != fmt.Sprint(before) {
+		t.Fatalf("unmatched SSID request changed interfaces: %+v -> %+v", before, keyByID())
+	}
+
+	// Selecting "HomeNet" targets both host bands (wlan0 + wlan8) but not the guest.
+	out3 := a.doJSON("POST", "/api/change", map[string]any{
+		"device_ids": []string{devID}, "mode": "custom", "password": "HomeOnlyPass1", "ssids": []string{"HomeNet"},
+	}, true, 200)
+	res3 := out3["job"].(map[string]any)["devices"].([]any)[0].(map[string]any)
+	changes3 := res3["changes"].([]any)
+	if len(changes3) != 2 {
+		t.Fatalf("expected both host bands targeted, got %+v", changes3)
+	}
+	keys = keyByID()
+	if keys["wlan0"] != "HomeOnlyPass1" || keys["wlan8"] != "HomeOnlyPass1" || keys["wlan_guest"] != "guest-old-key" {
+		t.Fatalf("HomeNet targeting wrong: %+v", keys)
 	}
 }
 

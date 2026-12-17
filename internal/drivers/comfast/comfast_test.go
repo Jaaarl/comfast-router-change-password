@@ -411,6 +411,45 @@ func TestApplyValidationDoesNotWrite(t *testing.T) {
 	}
 }
 
+func TestSeparateModeTargetsOnlyRequestedInterface(t *testing.T) {
+	f := newFakeRouter(false)
+	s, _ := openTestSession(t, f)
+	ctx := context.Background()
+	res, err := s.ApplyAPKeys(ctx, map[string]string{"wlan0": testNewKey})
+	if err != nil {
+		t.Fatalf("ApplyAPKeys single 2.4G: %v", err)
+	}
+	if res.Uncertain || len(res.Changes) != 1 || res.Changes[0].InterfaceID != "wlan0" {
+		t.Fatalf("expected only wlan0 change, got %+v", res)
+	}
+	if f.setCalls != 1 {
+		t.Fatalf("expected one save, got %d", f.setCalls)
+	}
+	wifis := asSlice(f.lastSet["wifis"])
+	if field(asMap(wifis[0]), "key") != testNewKey {
+		t.Fatalf("selected 2.4G interface not updated: %+v", wifis[0])
+	}
+	if field(asMap(wifis[8]), "key") != testOldKey {
+		t.Fatalf("unselected 5G interface changed: %+v", wifis[8])
+	}
+	snap, err := s.Snapshot(ctx)
+	if err != nil {
+		t.Fatalf("Snapshot: %v", err)
+	}
+	for _, iface := range snap.Interfaces {
+		switch iface.ID {
+		case "wlan0":
+			if iface.CurrentKey != testNewKey {
+				t.Fatalf("wlan0 read-back wrong: %+v", iface)
+			}
+		case "wlan8":
+			if iface.CurrentKey != testOldKey {
+				t.Fatalf("wlan8 should stay unchanged: %+v", iface)
+			}
+		}
+	}
+}
+
 func TestCombinedModePreservedAndChangesBothBands(t *testing.T) {
 	f := newFakeRouter(true)
 	s, _ := openTestSession(t, f)

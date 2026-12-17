@@ -9,6 +9,7 @@
     resultJob: null,
     selected: new Set(),
     knownDeviceIds: new Set(),
+    ssidSelected: new Set(),
     busy: false,
     view: 'loading'
   };
@@ -214,6 +215,7 @@
     try { await api('/api/logout', { method: 'POST', body: {} }); } catch (e) { /* ignore */ }
     state.selected.clear();
     state.knownDeviceIds.clear();
+    state.ssidSelected.clear();
     $('devices-list').replaceChildren();
     $('history-list').replaceChildren();
     show($('result-panel'), false);
@@ -281,7 +283,7 @@
       cb.setAttribute('aria-label', 'Select ' + dev.name);
       cb.addEventListener('change', function () {
         if (cb.checked) state.selected.add(dev.id); else state.selected.delete(dev.id);
-        updateChangeControls();
+        renderSSIDList();
       });
       selectWrap.appendChild(cb);
       head.appendChild(selectWrap);
@@ -340,6 +342,71 @@
       foot.appendChild(el('span', '', dev.driver_id || ''));
       card.appendChild(foot);
       list.appendChild(card);
+    });
+
+    renderSSIDList();
+  }
+
+  // ---------- SSID picker ----------
+
+  function selectedDevices() {
+    return state.devices.filter(function (d) { return state.selected.has(d.id); });
+  }
+
+  // Unique SSID options across the selected devices, only enabled and
+  // password-protected interfaces that the backend can change.
+  function collectSSIDOptions() {
+    var byName = new Map();
+    selectedDevices().forEach(function (dev) {
+      (dev.interfaces || []).forEach(function (iface) {
+        if (!iface.enabled || !iface.can_change_key || !iface.ssid) return;
+        var opt = byName.get(iface.ssid);
+        if (!opt) {
+          opt = { ssid: iface.ssid, bands: [], devices: [], seenBands: {}, seenDevices: {} };
+          byName.set(iface.ssid, opt);
+        }
+        if (iface.band && !opt.seenBands[iface.band]) {
+          opt.seenBands[iface.band] = true;
+          opt.bands.push(iface.band);
+        }
+        var devName = dev.name || dev.base_url;
+        if (!opt.seenDevices[devName]) {
+          opt.seenDevices[devName] = true;
+          opt.devices.push(devName);
+        }
+      });
+    });
+    return Array.from(byName.values());
+  }
+
+  function renderSSIDList() {
+    var options = collectSSIDOptions();
+    var names = new Set(options.map(function (o) { return o.ssid; }));
+    // Drop selections for SSIDs that are no longer available on the selected devices.
+    state.ssidSelected.forEach(function (name) { if (!names.has(name)) state.ssidSelected.delete(name); });
+
+    var list = $('ssid-list');
+    list.replaceChildren();
+    show($('ssid-empty'), options.length === 0);
+    show(list, options.length > 0);
+
+    options.forEach(function (opt) {
+      var label = el('label', 'ssid-option');
+      var cb = document.createElement('input');
+      cb.type = 'checkbox';
+      cb.className = 'ssid-checkbox';
+      cb.checked = state.ssidSelected.has(opt.ssid);
+      cb.setAttribute('aria-label', 'Change SSID ' + opt.ssid);
+      cb.addEventListener('change', function () {
+        if (cb.checked) state.ssidSelected.add(opt.ssid); else state.ssidSelected.delete(opt.ssid);
+        updateChangeControls();
+      });
+      var body = el('span', 'ssid-option-main');
+      body.appendChild(el('strong', 'ssid-option-name', opt.ssid));
+      body.appendChild(el('small', 'ssid-option-meta', opt.bands.join(' + ') + ' · ' + opt.devices.join(', ')));
+      label.appendChild(cb);
+      label.appendChild(body);
+      list.appendChild(label);
     });
 
     updateChangeControls();
@@ -421,11 +488,25 @@
   function updateChangeControls() {
     var btn = $('change-btn');
     var n = state.selected.size;
-    btn.disabled = state.busy || n === 0;
-    btn.textContent = state.busy ? 'Changing passwords…' : ('Change WiFi passwords' + (n > 0 ? ' (' + n + ')' : ''));
+    var s = state.ssidSelected.size;
+    var options = collectSSIDOptions();
+    btn.disabled = state.busy || n === 0 || s === 0;
+    if (state.busy) {
+      btn.textContent = 'Changing passwords…';
+    } else if (s === 0) {
+      btn.textContent = 'Select SSIDs to change';
+    } else {
+      btn.textContent = 'Change password · ' + s + ' SSID' + (s === 1 ? '' : 's') + (n > 0 ? ' · ' + n + (n === 1 ? ' device' : ' devices') : '');
+    }
     document.querySelectorAll('input[name="change-mode"], #custom-password').forEach(function (input) {
       input.disabled = state.busy;
     });
+    document.querySelectorAll('.ssid-checkbox').forEach(function (cb) {
+      cb.disabled = state.busy;
+    });
+    var allSelected = options.length > 0 && options.every(function (o) { return state.ssidSelected.has(o.ssid); });
+    $('select-all-ssids-btn').disabled = state.busy || options.length === 0 || allSelected;
+    $('clear-ssids-btn').disabled = state.busy || s === 0;
   }
 
   async function handleChange(ev) {
@@ -434,8 +515,12 @@
     setFormError('change-error', '');
     var ids = state.devices.filter(function (d) { return state.selected.has(d.id); }).map(function (d) { return d.id; });
     if (!ids.length) { setFormError('change-error', 'Select at least one device.'); return; }
+    var targetSSIDs = collectSSIDOptions().map(function (o) { return o.ssid; }).filter(function (name) {
+      return state.ssidSelected.has(name);
+    });
+    if (!targetSSIDs.length) { setFormError('change-error', 'Check at least one SSID to change.'); return; }
     var mode = selectedMode();
-    var body = { device_ids: ids, mode: mode };
+    var body = { device_ids: ids, mode: mode, ssids: targetSSIDs };
     if (mode === 'custom') {
       var pw = $('custom-password').value;
       if (!/^[\x20-\x7e]{8,63}$/.test(pw)) {
@@ -527,6 +612,12 @@
     if (job.rolled_back) summary.appendChild(el('span', 'badge', 'Rolled back'));
     if (job.source_job_id) summary.appendChild(el('span', '', 'source job ' + job.source_job_id.slice(0, 8)));
     content.appendChild(summary);
+    if (job.kind === 'change' && job.target_ssids && job.target_ssids.length) {
+      var targetsLine = el('div', 'job-targets');
+      targetsLine.appendChild(el('span', 'muted', 'Selected SSIDs: '));
+      targetsLine.appendChild(el('strong', '', job.target_ssids.join(', ')));
+      content.appendChild(targetsLine);
+    }
 
     (job.devices || []).forEach(function (res) {
       var box = el('div', 'result-device');
@@ -604,7 +695,8 @@
       main.appendChild(el('strong', '', kindLabel(job.kind) + (job.kind === 'rollback' ? ' · ' + formatDate(job.created_at) : '')));
       if (job.kind !== 'rollback') {
         var names = (job.devices || []).map(function (d) { return d.device_name; }).filter(Boolean).join(', ');
-        main.appendChild(el('span', 'history-meta', modeLabel(job.mode) + (names ? ' · ' + names : '') + ' · ' + formatDate(job.created_at)));
+        var ssidText = (job.target_ssids && job.target_ssids.length) ? ' · SSIDs: ' + job.target_ssids.join(', ') : '';
+        main.appendChild(el('span', 'history-meta', modeLabel(job.mode) + (names ? ' · ' + names : '') + ssidText + ' · ' + formatDate(job.created_at)));
       } else if (job.source_job_id) {
         main.appendChild(el('span', 'history-meta', 'source ' + job.source_job_id.slice(0, 8)));
       }
@@ -636,6 +728,14 @@
     });
     $('cancel-add-btn').addEventListener('click', function () { openAddPanel(false); });
     $('add-device-form').addEventListener('submit', handleAddDevice);
+    $('select-all-ssids-btn').addEventListener('click', function () {
+      collectSSIDOptions().forEach(function (o) { state.ssidSelected.add(o.ssid); });
+      renderSSIDList();
+    });
+    $('clear-ssids-btn').addEventListener('click', function () {
+      state.ssidSelected.clear();
+      renderSSIDList();
+    });
     $('change-form').addEventListener('submit', handleChange);
     document.querySelectorAll('input[name="change-mode"]').forEach(function (input) {
       input.addEventListener('change', syncModeFields);

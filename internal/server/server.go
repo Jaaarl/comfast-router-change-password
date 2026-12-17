@@ -602,6 +602,7 @@ func (s *Server) handleChange(w http.ResponseWriter, r *http.Request, _ session)
 		DeviceIDs []string `json:"device_ids"`
 		Mode      string   `json:"mode"`
 		Password  string   `json:"password"`
+		SSIDs     []string `json:"ssids"`
 	}
 	if err := decodeJSONBody(w, r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
@@ -612,6 +613,36 @@ func (s *Server) handleChange(w http.ResponseWriter, r *http.Request, _ session)
 	default:
 		writeError(w, http.StatusBadRequest, "mode must be custom, shared or unique")
 		return
+	}
+	// Optional SSID filter: omitted means every enabled, password-protected
+	// WiFi network on the selected devices (legacy one-click-all behaviour).
+	// When provided, only networks whose SSID matches a listed name are changed.
+	var onlySSIDs map[string]bool
+	var targetSSIDs []string
+	if req.SSIDs != nil {
+		if len(req.SSIDs) == 0 {
+			writeError(w, http.StatusBadRequest, "Select at least one SSID to change")
+			return
+		}
+		if len(req.SSIDs) > 64 {
+			writeError(w, http.StatusBadRequest, "Too many SSIDs selected")
+			return
+		}
+		onlySSIDs = make(map[string]bool, len(req.SSIDs))
+		for _, ssid := range req.SSIDs {
+			if ssid == "" {
+				writeError(w, http.StatusBadRequest, "SSID name cannot be empty")
+				return
+			}
+			if len(ssid) > 32 {
+				writeError(w, http.StatusBadRequest, "SSID name is too long (max 32 bytes)")
+				return
+			}
+			if !onlySSIDs[ssid] {
+				onlySSIDs[ssid] = true
+				targetSSIDs = append(targetSSIDs, ssid)
+			}
+		}
 	}
 	seen := make(map[string]bool)
 	var devices []store.Device
@@ -667,7 +698,7 @@ func (s *Server) handleChange(w http.ResponseWriter, r *http.Request, _ session)
 	}
 
 	now := time.Now().UTC()
-	job := store.Job{ID: store.NewID(), Kind: "change", Mode: req.Mode, Status: "running", CreatedAt: now}
+	job := store.Job{ID: store.NewID(), Kind: "change", Mode: req.Mode, Status: "running", CreatedAt: now, TargetSSIDs: targetSSIDs}
 	for _, d := range devices {
 		job.Devices = append(job.Devices, store.DeviceResult{
 			DeviceID: d.ID, DeviceName: d.Name, BaseURL: d.BaseURL, Status: "running", Message: "Waiting for worker…",
@@ -677,7 +708,7 @@ func (s *Server) handleChange(w http.ResponseWriter, r *http.Request, _ session)
 		writeError(w, http.StatusInternalServerError, "Could not create job: "+err.Error())
 		return
 	}
-	job = s.runJob(context.Background(), job, devices, nil, newKeys)
+	job = s.runJob(context.Background(), job, devices, nil, newKeys, onlySSIDs)
 	if err := s.store.UpdateJob(job); err != nil {
 		writeError(w, http.StatusInternalServerError, "Job finished, but its result could not be saved: "+err.Error())
 		return
@@ -762,7 +793,7 @@ func (s *Server) handleRollback(w http.ResponseWriter, r *http.Request, _ sessio
 		return
 	}
 	if len(devices) > 0 {
-		job = s.runJob(context.Background(), job, devices, keyMaps, nil)
+		job = s.runJob(context.Background(), job, devices, keyMaps, nil, nil)
 	}
 	job.Devices = append(job.Devices, extraResults...)
 	job.Status = jobStatus(job.Devices)

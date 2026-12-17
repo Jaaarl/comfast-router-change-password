@@ -74,10 +74,13 @@ func TestOpenInfoSnapshotSmartConnectOn(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Snapshot: %v", err)
 	}
-	if !snap.Combine || len(snap.Interfaces) != 2 {
+	if !snap.Combine || len(snap.Interfaces) != 6 {
 		t.Fatalf("unexpected snapshot: %+v", snap)
 	}
 	i2, i5 := snap.Interfaces[0], snap.Interfaces[1]
+	if snap.Interfaces[2].ID != "guest_2g" || snap.Interfaces[2].Enabled || snap.Interfaces[4].ID != "iot_2g" || snap.Interfaces[4].Enabled {
+		t.Fatalf("disabled guest/IoT slots should be listed but not enabled: %+v", snap.Interfaces[2:])
+	}
 	if i2.ID != "host_2g" || i2.Band != "2.4 GHz" || i2.SSID != "TestWiFi" || i2.CurrentKey != oldKey || !i2.Enabled || !i2.CanChangeKey || i2.Security != "wpa2-psk" {
 		t.Fatalf("unexpected 2.4G interface: %+v", i2)
 	}
@@ -264,6 +267,75 @@ func TestSmartConnectOffIndependentBands(t *testing.T) {
 	st = env.emu.State()
 	if st.Bands[0].Key != "Only24Change" || st.Bands[1].Key != "NewPass50" || st.WriteCounts != [2]int{2, 1} {
 		t.Fatalf("partial non-smart apply wrong: %+v", st)
+	}
+}
+
+func TestGuestSSIDCanBeTargetedIndependently(t *testing.T) {
+	cfg := baseConfig()
+	cfg.Guest2GEnabled = true
+	cfg.GuestSSID2G = "Cafe Guest"
+	cfg.GuestKey2G = "guestoldpass"
+	env := newTestEnv(t, cfg)
+	s := env.open()
+	defer s.Close(context.Background())
+	ctx := context.Background()
+
+	snap, err := s.Snapshot(ctx)
+	if err != nil {
+		t.Fatalf("Snapshot: %v", err)
+	}
+	if len(snap.Interfaces) != 6 || !snap.Combine {
+		t.Fatalf("unexpected snapshot: %+v", snap)
+	}
+	var guest, guest5 driver.WiFiInterface
+	for _, iface := range snap.Interfaces {
+		switch iface.ID {
+		case "guest_2g":
+			guest = iface
+		case "guest_5g":
+			guest5 = iface
+		}
+	}
+	if !guest.Enabled || !guest.CanChangeKey || guest.SSID != "Cafe Guest" || guest.CurrentKey != "guestoldpass" {
+		t.Fatalf("guest interface wrong: %+v", guest)
+	}
+	if guest5.Enabled || guest5.CanChangeKey {
+		t.Fatalf("disabled 5G guest should not be changeable: %+v", guest5)
+	}
+
+	// Target only the guest 2.4 GHz SSID while Smart Connect is on: host bands
+	// must not be touched.
+	newGuestKey := "Guest Pass&1"
+	res, err := s.ApplyAPKeys(ctx, map[string]string{"guest_2g": newGuestKey})
+	if err != nil {
+		t.Fatalf("guest-only ApplyAPKeys: %v", err)
+	}
+	if res.Uncertain || len(res.Changes) != 1 || res.Changes[0].InterfaceID != "guest_2g" || res.Changes[0].SSID != "Cafe Guest" {
+		t.Fatalf("unexpected guest changes: %+v", res)
+	}
+	st := env.emu.State()
+	if st.Slots["33|1,2,0"].Key != newGuestKey || st.Slots["33|1,1,0"].Key != oldKey || st.Slots["33|2,1,0"].Key != oldKey {
+		t.Fatalf("guest-only change leaked into host: %+v", st.Slots)
+	}
+	if !st.SmartConnect {
+		t.Fatal("Smart Connect must stay enabled")
+	}
+
+	// Targeting the unified host SSID updates both host bands but must leave
+	// the guest network untouched, even though Smart Connect is enabled.
+	res2, err := s.ApplyAPKeys(ctx, map[string]string{"host_2g": newKey})
+	if err != nil {
+		t.Fatalf("host-only ApplyAPKeys: %v", err)
+	}
+	if len(res2.Changes) != 2 {
+		t.Fatalf("expected both host bands in changes: %+v", res2.Changes)
+	}
+	st = env.emu.State()
+	if st.Slots["33|1,1,0"].Key != newKey || st.Slots["33|2,1,0"].Key != newKey || st.Slots["33|1,2,0"].Key != newGuestKey {
+		t.Fatalf("host change leaked into guest network: %+v", st.Slots)
+	}
+	if st.Slots["33|1,2,0"].SSID != "Cafe Guest" || st.Slots["33|1,1,0"].SSID != "TestWiFi" {
+		t.Fatalf("SSIDs changed unexpectedly: %+v", st.Slots)
 	}
 }
 

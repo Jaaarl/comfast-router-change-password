@@ -70,6 +70,7 @@ type Job struct {
 	CreatedAt   time.Time      `json:"created_at"`
 	FinishedAt  *time.Time     `json:"finished_at,omitempty"`
 	SourceJobID string         `json:"source_job_id,omitempty"`
+	TargetSSIDs []string       `json:"target_ssids,omitempty"`
 	RolledBack  bool           `json:"rolled_back,omitempty"`
 	Devices     []DeviceResult `json:"devices"`
 }
@@ -128,6 +129,7 @@ type diskJob struct {
 	CreatedAt   time.Time    `json:"created_at"`
 	FinishedAt  *time.Time   `json:"finished_at,omitempty"`
 	SourceJobID string       `json:"source_job_id,omitempty"`
+	TargetSSIDs []string     `json:"target_ssids,omitempty"`
 	RolledBack  bool         `json:"rolled_back,omitempty"`
 	Devices     []diskResult `json:"devices"`
 }
@@ -284,7 +286,8 @@ func (s *Store) loadDisk(ds *diskStore) error {
 		j := &Job{
 			ID: dj.ID, Kind: dj.Kind, Mode: dj.Mode, Status: dj.Status,
 			CreatedAt: dj.CreatedAt, FinishedAt: dj.FinishedAt,
-			SourceJobID: dj.SourceJobID, RolledBack: dj.RolledBack,
+			SourceJobID: dj.SourceJobID, TargetSSIDs: append([]string(nil), dj.TargetSSIDs...),
+			RolledBack: dj.RolledBack,
 		}
 		for _, dr := range dj.Devices {
 			res := DeviceResult{
@@ -336,7 +339,8 @@ func (s *Store) persistLocked() error {
 		dj := diskJob{
 			ID: j.ID, Kind: j.Kind, Mode: j.Mode, Status: j.Status,
 			CreatedAt: j.CreatedAt, FinishedAt: j.FinishedAt,
-			SourceJobID: j.SourceJobID, RolledBack: j.RolledBack,
+			SourceJobID: j.SourceJobID, TargetSSIDs: append([]string(nil), j.TargetSSIDs...),
+			RolledBack: j.RolledBack,
 		}
 		for _, r := range j.Devices {
 			dr := diskResult{
@@ -542,6 +546,7 @@ func cloneJob(j *Job) Job {
 		t := *j.FinishedAt
 		c.FinishedAt = &t
 	}
+	c.TargetSSIDs = append([]string(nil), j.TargetSSIDs...)
 	c.Devices = make([]DeviceResult, len(j.Devices))
 	for i, d := range j.Devices {
 		c.Devices[i] = d

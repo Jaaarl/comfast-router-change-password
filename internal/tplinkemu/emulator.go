@@ -33,6 +33,10 @@ const (
 	deviceBlock       = "0|1,0,0"
 	mbssid2G          = "33|1,1,0"
 	mbssid5G          = "33|2,1,0"
+	mbssidGuest2G     = "33|1,2,0"
+	mbssidGuest5G     = "33|2,2,0"
+	mbssidIoT2G       = "33|1,9,0"
+	mbssidIoT5G       = "33|2,9,0"
 	basic2G           = "32|1,0,0"
 	basic5G           = "32|2,0,0"
 	challengeChars    = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789!@#$%^&*()-_=+[]{}<>?,.:;"
@@ -52,6 +56,21 @@ type Config struct {
 	WiFiPassword5G  string
 	Enable2G        bool
 	Enable5G        bool
+
+	// Guest and IoT BSSIDs default to disabled; tests/CLI can enable them and
+	// override their synthetic SSIDs/keys.
+	Guest2GEnabled bool
+	Guest5GEnabled bool
+	IoT2GEnabled   bool
+	IoT5GEnabled   bool
+	GuestSSID2G    string
+	GuestSSID5G    string
+	GuestKey2G     string
+	GuestKey5G     string
+	IoTSSID2G      string
+	IoTSSID5G      string
+	IoTKey2G       string
+	IoTKey5G       string
 }
 
 // DefaultConfig returns a synthetic Archer A6 V4 with Smart Connect enabled.
@@ -70,6 +89,14 @@ func DefaultConfig() Config {
 		WiFiPassword5G:  "tplinkpassword",
 		Enable2G:        true,
 		Enable5G:        true,
+		GuestSSID2G:     "TestGuest",
+		GuestSSID5G:     "TestGuest_5G",
+		GuestKey2G:      "guestpassword",
+		GuestKey5G:      "guestpassword",
+		IoTSSID2G:       "TestIoT",
+		IoTSSID5G:       "TestIoT_5G",
+		IoTKey2G:        "iotpassword",
+		IoTKey5G:        "iotpassword",
 	}
 }
 
@@ -85,7 +112,8 @@ type BandState struct {
 // State is a decoded snapshot of the emulator for test assertions.
 type State struct {
 	SmartConnect bool
-	Bands        [2]BandState
+	Bands        [2]BandState         // host 2.4 GHz / 5 GHz (kept for convenience)
+	Slots        map[string]BandState // MBSSID block key ("33|b,slot,0") -> state
 	WriteCounts  [2]int
 }
 
@@ -139,6 +167,30 @@ func New(cfg Config) (*Emulator, error) {
 	if cfg.WiFiPassword5G == "" {
 		cfg.WiFiPassword5G = def.WiFiPassword5G
 	}
+	if cfg.GuestSSID2G == "" {
+		cfg.GuestSSID2G = def.GuestSSID2G
+	}
+	if cfg.GuestSSID5G == "" {
+		cfg.GuestSSID5G = def.GuestSSID5G
+	}
+	if cfg.GuestKey2G == "" {
+		cfg.GuestKey2G = def.GuestKey2G
+	}
+	if cfg.GuestKey5G == "" {
+		cfg.GuestKey5G = def.GuestKey5G
+	}
+	if cfg.IoTSSID2G == "" {
+		cfg.IoTSSID2G = def.IoTSSID2G
+	}
+	if cfg.IoTSSID5G == "" {
+		cfg.IoTSSID5G = def.IoTSSID5G
+	}
+	if cfg.IoTKey2G == "" {
+		cfg.IoTKey2G = def.IoTKey2G
+	}
+	if cfg.IoTKey5G == "" {
+		cfg.IoTKey5G = def.IoTKey5G
+	}
 	key, err := rsa.GenerateKey(rand.Reader, 1024)
 	if err != nil {
 		return nil, fmt.Errorf("generate RSA key: %w", err)
@@ -179,15 +231,39 @@ func (e *Emulator) SetWriteFailure(band, status int) {
 func (e *Emulator) State() State {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	st := State{SmartConnect: e.blockFieldLocked(smartConnectBlock, "enable") == "1", WriteCounts: e.writeCounts}
-	for i, keys := range [2][2]string{{mbssid2G, basic2G}, {mbssid5G, basic5G}} {
-		m, b := keys[0], keys[1]
-		st.Bands[i] = BandState{
-			SSID:         e.blockFieldLocked(m, "cSsid"),
-			Key:          e.blockFieldLocked(m, "cPskSecret"),
-			SecurityType: e.blockFieldLocked(m, "SecurityType"),
-			Hidden:       e.blockFieldLocked(m, "bBcastSsid") == "0",
-			Enabled:      e.blockFieldLocked(m, "bEnable") == "1" && e.blockFieldLocked(b, "bEnabled") == "1",
+	st := State{
+		SmartConnect: e.blockFieldLocked(smartConnectBlock, "enable") == "1",
+		WriteCounts:  e.writeCounts,
+		Slots:        make(map[string]BandState, 6),
+	}
+	basicForBand := func(band int) string {
+		if band == 0 {
+			return basic2G
+		}
+		return basic5G
+	}
+	for _, entry := range []struct {
+		key  string
+		band int
+	}{
+		{mbssid2G, 0}, {mbssid5G, 1},
+		{mbssidGuest2G, 0}, {mbssidGuest5G, 1},
+		{mbssidIoT2G, 0}, {mbssidIoT5G, 1},
+	} {
+		radioEnabled := e.blockFieldLocked(basicForBand(entry.band), "bEnabled") == "1"
+		slot := BandState{
+			SSID:         e.blockFieldLocked(entry.key, "cSsid"),
+			Key:          e.blockFieldLocked(entry.key, "cPskSecret"),
+			SecurityType: e.blockFieldLocked(entry.key, "SecurityType"),
+			Hidden:       e.blockFieldLocked(entry.key, "bBcastSsid") == "0",
+			Enabled:      e.blockFieldLocked(entry.key, "bEnable") == "1" && radioEnabled,
+		}
+		st.Slots[entry.key] = slot
+		if entry.key == mbssid2G {
+			st.Bands[0] = slot
+		}
+		if entry.key == mbssid5G {
+			st.Bands[1] = slot
 		}
 	}
 	return st
@@ -377,6 +453,10 @@ func (e *Emulator) initBlocksLocked() {
 	}
 	e.blocks[mbssid2G] = mbssidBlockLines(e.cfg.SSID2G, e.cfg.WiFiPassword2G, e.cfg.Enable2G)
 	e.blocks[mbssid5G] = mbssidBlockLines(e.cfg.SSID5G, e.cfg.WiFiPassword5G, e.cfg.Enable5G)
+	e.blocks[mbssidGuest2G] = mbssidBlockLines(e.cfg.GuestSSID2G, e.cfg.GuestKey2G, e.cfg.Guest2GEnabled)
+	e.blocks[mbssidGuest5G] = mbssidBlockLines(e.cfg.GuestSSID5G, e.cfg.GuestKey5G, e.cfg.Guest5GEnabled)
+	e.blocks[mbssidIoT2G] = mbssidBlockLines(e.cfg.IoTSSID2G, e.cfg.IoTKey2G, e.cfg.IoT2GEnabled)
+	e.blocks[mbssidIoT5G] = mbssidBlockLines(e.cfg.IoTSSID5G, e.cfg.IoTKey5G, e.cfg.IoT5GEnabled)
 	e.blocks[basic2G] = basicBlockLines(0)
 	e.blocks[basic5G] = basicBlockLines(1)
 	if !e.cfg.Enable2G {

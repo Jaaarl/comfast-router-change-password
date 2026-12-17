@@ -60,9 +60,11 @@ func jobStatus(results []store.DeviceResult) string {
 	}
 }
 
-// runDeviceChange applies either a single new password to every enabled AP on
-// the device (newKey != "") or the supplied per-interface rollback keys.
-func (s *Server) runDeviceChange(ctx context.Context, dev store.Device, rollbackKeys map[string]string, newKey string) store.DeviceResult {
+// runDeviceChange applies either a single new password to the selected enabled
+// APs on the device (newKey != "") or the supplied per-interface rollback keys.
+// onlySSIDs nil means every enabled, password-protected AP; otherwise only
+// interfaces whose SSID name is in the set are targeted.
+func (s *Server) runDeviceChange(ctx context.Context, dev store.Device, rollbackKeys map[string]string, newKey string, onlySSIDs map[string]bool) store.DeviceResult {
 	res := store.DeviceResult{
 		DeviceID:   dev.ID,
 		DeviceName: dev.Name,
@@ -106,9 +108,13 @@ func (s *Server) runDeviceChange(ctx context.Context, dev store.Device, rollback
 		}
 	} else {
 		for _, iface := range baseline.Interfaces {
-			if iface.CanChangeKey {
-				desired[iface.ID] = newKey
+			if !iface.CanChangeKey {
+				continue
 			}
+			if onlySSIDs != nil && !onlySSIDs[iface.SSID] {
+				continue
+			}
+			desired[iface.ID] = newKey
 		}
 	}
 	if len(desired) == 0 {
@@ -117,6 +123,9 @@ func (s *Server) runDeviceChange(ctx context.Context, dev store.Device, rollback
 		cc()
 		if rollbackKeys != nil {
 			return fail("no stored interfaces are available to roll back")
+		}
+		if onlySSIDs != nil {
+			return fail("none of the selected SSIDs are enabled, password-protected WiFi networks on this device")
 		}
 		return fail("no enabled, password-protected WiFi APs were found on this device")
 	}
@@ -331,7 +340,7 @@ func sleepCtx(ctx context.Context, d time.Duration) bool {
 }
 
 // runJob executes device changes with bounded concurrency.
-func (s *Server) runJob(ctx context.Context, job store.Job, devices []store.Device, perDeviceKeys []map[string]string, newKeys []string) store.Job {
+func (s *Server) runJob(ctx context.Context, job store.Job, devices []store.Device, perDeviceKeys []map[string]string, newKeys []string, onlySSIDs map[string]bool) store.Job {
 	results := make([]store.DeviceResult, len(devices))
 	sem := make(chan struct{}, jobConcurrency)
 	var wg sync.WaitGroup
@@ -352,7 +361,7 @@ func (s *Server) runJob(ctx context.Context, job store.Job, devices []store.Devi
 			if i < len(newKeys) {
 				newKey = newKeys[i]
 			}
-			results[i] = s.runDeviceChange(deviceCtx, devices[i], rollbackKeys, newKey)
+			results[i] = s.runDeviceChange(deviceCtx, devices[i], rollbackKeys, newKey, onlySSIDs)
 		}()
 	}
 	wg.Wait()

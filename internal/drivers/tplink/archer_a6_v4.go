@@ -49,20 +49,33 @@ const (
 	codeLogout     = 11
 )
 
-type bandDef struct {
-	ID          string
-	IfName      string
-	Band        string
-	Radio       string
-	MBSSIDKey   string
-	BasicKey    string
-	MBSSIDLayer string
-	BasicLayer  string
+const (
+	kindHost  = "host"
+	kindGuest = "guest"
+	kindIoT   = "iot"
+)
+
+type slotDef struct {
+	ID        string
+	IfName    string
+	Band      string
+	Radio     string
+	Kind      string
+	BandIndex int
+	MBSSIDKey string
+	BasicKey  string // host slots only; guest/IoT MBSSIDs have no separate basic block
 }
 
-var bandDefs = [2]bandDef{
-	{ID: "host_2g", IfName: "wireless_2g", Band: "2.4 GHz", Radio: "radio0", MBSSIDKey: "33|1,1,0", BasicKey: "32|1,0,0", MBSSIDLayer: "1,1,0", BasicLayer: "1,0,0"},
-	{ID: "host_5g", IfName: "wireless_5g", Band: "5 GHz", Radio: "radio1", MBSSIDKey: "33|2,1,0", BasicKey: "32|2,0,0", MBSSIDLayer: "2,1,0", BasicLayer: "2,0,0"},
+// slotDefs lists the six Archer A6 host/guest/IoT BSSID slots that are read
+// and can be targeted for password changes. Host 2.4/5 GHz share one unified
+// network when Smart Connect is enabled.
+var slotDefs = [6]slotDef{
+	{ID: "host_2g", IfName: "wireless_2g", Band: "2.4 GHz", Radio: "radio0", Kind: kindHost, BandIndex: 0, MBSSIDKey: "33|1,1,0", BasicKey: "32|1,0,0"},
+	{ID: "host_5g", IfName: "wireless_5g", Band: "5 GHz", Radio: "radio1", Kind: kindHost, BandIndex: 1, MBSSIDKey: "33|2,1,0", BasicKey: "32|2,0,0"},
+	{ID: "guest_2g", IfName: "guest_2g", Band: "2.4 GHz", Radio: "radio0", Kind: kindGuest, BandIndex: 0, MBSSIDKey: "33|1,2,0"},
+	{ID: "guest_5g", IfName: "guest_5g", Band: "5 GHz", Radio: "radio1", Kind: kindGuest, BandIndex: 1, MBSSIDKey: "33|2,2,0"},
+	{ID: "iot_2g", IfName: "iot_2g", Band: "2.4 GHz", Radio: "radio0", Kind: kindIoT, BandIndex: 0, MBSSIDKey: "33|1,9,0"},
+	{ID: "iot_5g", IfName: "iot_5g", Band: "5 GHz", Radio: "radio1", Kind: kindIoT, BandIndex: 1, MBSSIDKey: "33|2,9,0"},
 }
 
 type Driver struct{}
@@ -694,7 +707,7 @@ func (s *session) readDevice(ctx context.Context) (deviceInfo, error) {
 	}, nil
 }
 
-type bandView struct {
+type slotView struct {
 	Def          int
 	SSID         string
 	Key          string
@@ -703,12 +716,12 @@ type bandView struct {
 	Hidden       bool
 	CanChangeKey bool
 	MBSSID       *block
-	Basic        *block
+	Basic        *block // host slots only
 }
 
 type wifiState struct {
 	SmartConnect bool
-	Bands        [2]bandView
+	Slots        [6]slotView
 }
 
 func isPSKSecurityType(t string) bool {
@@ -742,12 +755,14 @@ func securityLabel(t string) string {
 }
 
 func (s *session) readWifi(ctx context.Context) (*wifiState, error) {
-	request := strings.Join([]string{
-		smartConnectBlock,
-		bandDefs[0].MBSSIDKey, bandDefs[0].BasicKey,
-		bandDefs[1].MBSSIDKey, bandDefs[1].BasicKey,
-	}, "#")
-	data, _, err := s.rpc(ctx, codeRead, 1, request)
+	parts := []string{smartConnectBlock}
+	for _, def := range slotDefs {
+		parts = append(parts, def.MBSSIDKey)
+		if def.BasicKey != "" {
+			parts = append(parts, def.BasicKey)
+		}
+	}
+	data, _, err := s.rpc(ctx, codeRead, 1, strings.Join(parts, "#"))
 	if err != nil {
 		return nil, err
 	}
@@ -756,18 +771,43 @@ func (s *session) readWifi(ctx context.Context) (*wifiState, error) {
 	if b := blocks[smartConnectBlock]; b != nil {
 		st.SmartConnect = b.Fields["enable"] == "1"
 	}
-	for i, def := range bandDefs {
-		m := blocks[def.MBSSIDKey]
-		basic := blocks[def.BasicKey]
-		if m == nil || basic == nil {
-			return nil, fmt.Errorf("router response did not include wireless blocks for %s", def.Band)
+
+	// Radio-level blocks (32|band,0,0) control whether each band is enabled at
+	// all; they are read once per band and attached to every slot on that band.
+	var radioBasic [2]*block
+	for _, def := range slotDefs {
+		if def.Kind != kindHost {
+			continue
 		}
-		for _, required := range []string{"cSsid", "bEnable", "bEnabled", "SecurityType"} {
-			if _, ok := m.Fields[required]; !ok {
-				return nil, fmt.Errorf("router wireless block %s is missing field %s", def.MBSSIDKey, required)
+		b := blocks[def.BasicKey]
+		if b == nil {
+			return nil, fmt.Errorf("router response did not include radio block %s", def.BasicKey)
+		}
+		if _, ok := b.Fields["bEnabled"]; !ok {
+			return nil, fmt.Errorf("router radio block %s is missing field bEnabled", def.BasicKey)
+		}
+		radioBasic[def.BandIndex] = b
+	}
+
+	for i, def := range slotDefs {
+		m := blocks[def.MBSSIDKey]
+		if m == nil {
+			return nil, fmt.Errorf("router response did not include wireless block %s", def.MBSSIDKey)
+		}
+		required := []string{"cSsid", "bEnable", "SecurityType"}
+		if def.Kind == kindHost {
+			required = append(required, "bEnabled")
+		}
+		for _, name := range required {
+			if _, ok := m.Fields[name]; !ok {
+				return nil, fmt.Errorf("router wireless block %s is missing field %s", def.MBSSIDKey, name)
 			}
 		}
-		bv := bandView{
+		basic := radioBasic[def.BandIndex]
+		if def.Kind == kindHost {
+			basic = blocks[def.BasicKey]
+		}
+		sv := slotView{
 			Def:          i,
 			SSID:         m.Fields["cSsid"],
 			Key:          m.Fields["cPskSecret"],
@@ -776,27 +816,34 @@ func (s *session) readWifi(ctx context.Context) (*wifiState, error) {
 			MBSSID:       m,
 			Basic:        basic,
 		}
-		bv.Enabled = m.Fields["bEnable"] == "1" && m.Fields["bEnabled"] == "1"
-		bv.CanChangeKey = bv.Enabled && bv.SSID != "" && bv.Key != "" && isPSKSecurityType(bv.SecurityType)
-		st.Bands[i] = bv
+		enabled := m.Fields["bEnable"] == "1"
+		if v, ok := m.Fields["bEnabled"]; ok && v != "1" {
+			enabled = false
+		}
+		if basic == nil || basic.Fields["bEnabled"] != "1" {
+			enabled = false
+		}
+		sv.Enabled = enabled
+		sv.CanChangeKey = sv.Enabled && sv.SSID != "" && sv.Key != "" && isPSKSecurityType(sv.SecurityType)
+		st.Slots[i] = sv
 	}
 	return st, nil
 }
 
-func (bv bandView) interfaceView() driver.WiFiInterface {
-	def := bandDefs[bv.Def]
+func (sv slotView) interfaceView() driver.WiFiInterface {
+	def := slotDefs[sv.Def]
 	return driver.WiFiInterface{
 		ID:           def.ID,
 		Radio:        def.Radio,
 		Band:         def.Band,
-		SSID:         bv.SSID,
-		Enabled:      bv.Enabled,
-		Hidden:       bv.Hidden,
-		Security:     securityLabel(bv.SecurityType),
+		SSID:         sv.SSID,
+		Enabled:      sv.Enabled,
+		Hidden:       sv.Hidden,
+		Security:     securityLabel(sv.SecurityType),
 		IfName:       def.IfName,
 		Role:         "ap",
-		CanChangeKey: bv.CanChangeKey,
-		CurrentKey:   bv.Key,
+		CanChangeKey: sv.CanChangeKey,
+		CurrentKey:   sv.Key,
 	}
 }
 
@@ -815,8 +862,8 @@ func (s *session) Snapshot(ctx context.Context) (driver.Snapshot, error) {
 		Combined:  st.SmartConnect,
 	}
 	snap := driver.Snapshot{Info: info, Combine: st.SmartConnect}
-	for i := range bandDefs {
-		snap.Interfaces = append(snap.Interfaces, st.Bands[i].interfaceView())
+	for i := range slotDefs {
+		snap.Interfaces = append(snap.Interfaces, st.Slots[i].interfaceView())
 	}
 	return snap, nil
 }
@@ -836,15 +883,23 @@ type pendingWrite struct {
 	body string
 }
 
-func buildBandWrite(defIndex int, bv bandView, newKey string) (string, error) {
-	def := bandDefs[defIndex]
-	fields := cloneFields(bv.MBSSID.Fields)
+func buildSlotWrite(slotIndex int, sv slotView, newKey string) (string, error) {
+	def := slotDefs[slotIndex]
+	fields := cloneFields(sv.MBSSID.Fields)
 	fields["cPskSecret"] = newKey
 	mbssidText, err := serializeBlock(def.MBSSIDKey, fields, mbssidWriteSpecs)
 	if err != nil {
 		return "", err
 	}
-	basicText, err := serializeBlock(def.BasicKey, bv.Basic.Fields, basicWriteSpecs)
+	if def.Kind != kindHost {
+		// Guest/IoT BSSIDs live entirely in their MBSSID block; the radio-level
+		// (32|band,0,0) block is not part of those writes.
+		return mbssidText, nil
+	}
+	if sv.Basic == nil {
+		return "", fmt.Errorf("host radio block for %s is missing", def.ID)
+	}
+	basicText, err := serializeBlock(def.BasicKey, sv.Basic.Fields, basicWriteSpecs)
 	if err != nil {
 		return "", err
 	}
@@ -861,17 +916,17 @@ func (s *session) ApplyAPKeys(ctx context.Context, keys map[string]string) (driv
 	}
 
 	// Validate requested interface IDs and keys before any write.
-	byID := make(map[string]bandView, 2)
-	for i := range bandDefs {
-		byID[bandDefs[i].ID] = state.Bands[i]
+	byID := make(map[string]slotView, len(slotDefs))
+	for i := range slotDefs {
+		byID[slotDefs[i].ID] = state.Slots[i]
 	}
 	requested := make(map[string]string, len(keys))
 	for id, key := range keys {
-		bv, ok := byID[id]
+		sv, ok := byID[id]
 		if !ok {
 			return driver.ApplyResult{}, fmt.Errorf("interface %q is not a supported wireless interface", id)
 		}
-		if !bv.CanChangeKey {
+		if !sv.CanChangeKey {
 			return driver.ApplyResult{}, fmt.Errorf("interface %q is not an enabled password-protected access point", id)
 		}
 		if err := driver.ValidatePSK(key); err != nil {
@@ -880,51 +935,56 @@ func (s *session) ApplyAPKeys(ctx context.Context, keys map[string]string) (driv
 		requested[id] = key
 	}
 
-	// Smart Connect uses one unified SSID/password for both bands: update both
-	// enabled host bands with a single password and reject conflicting keys.
-	desired := make(map[string]string, 2)
-	if state.SmartConnect {
-		shared := ""
-		for _, v := range requested {
-			if shared == "" {
-				shared = v
-			} else if shared != v {
-				return driver.ApplyResult{}, errors.New("Smart Connect uses one shared password for both bands; conflicting passwords were supplied")
+	// Smart Connect unifies only the host 2.4/5 GHz network. If any host band
+	// is requested, update every enabled host band with one shared password
+	// and reject conflicting host keys. Guest and IoT BSSIDs remain
+	// independent even while Smart Connect is on.
+	desired := make(map[string]string, len(keys))
+	hostRequestedKey := ""
+	hostRequested := false
+	for id, key := range requested {
+		sv := byID[id]
+		def := slotDefs[sv.Def]
+		if def.Kind != kindHost {
+			desired[id] = key
+			continue
+		}
+		if state.SmartConnect {
+			if hostRequested && hostRequestedKey != key {
+				return driver.ApplyResult{}, errors.New("Smart Connect uses one shared password for both host bands; conflicting passwords were supplied")
 			}
-		}
-		groupSize := 0
-		for i := range bandDefs {
-			bv := state.Bands[i]
-			if bv.CanChangeKey {
-				groupSize++
-				desired[bandDefs[i].ID] = shared
-			}
-		}
-		if groupSize == 0 {
-			return driver.ApplyResult{}, errors.New("no enabled password-protected wireless networks found")
-		}
-	} else {
-		for id, key := range requested {
+			hostRequested = true
+			hostRequestedKey = key
+		} else {
 			desired[id] = key
 		}
+	}
+	if state.SmartConnect && hostRequested {
+		for i, def := range slotDefs {
+			if def.Kind == kindHost && state.Slots[i].CanChangeKey {
+				desired[def.ID] = hostRequestedKey
+			}
+		}
+	}
+	if len(desired) == 0 {
+		return driver.ApplyResult{}, errors.New("no enabled password-protected wireless networks found")
 	}
 
 	changes := make([]driver.KeyChange, 0, len(desired))
 	changedCount := 0
 	var writes []pendingWrite
-	// Process in band order (2.4 GHz then 5 GHz).
-	for i := range bandDefs {
-		def := bandDefs[i]
+	// Process in slot order: host 2.4/5, guest 2.4/5, IoT 2.4/5.
+	for i, def := range slotDefs {
 		newKey, targeted := desired[def.ID]
 		if !targeted {
 			continue
 		}
-		bv := state.Bands[i]
-		if !bv.CanChangeKey {
+		sv := state.Slots[i]
+		if !sv.CanChangeKey {
 			return driver.ApplyResult{}, fmt.Errorf("interface %q is not an enabled password-protected access point", def.ID)
 		}
-		if bv.Key != newKey {
-			body, err := buildBandWrite(i, bv, newKey)
+		if sv.Key != newKey {
+			body, err := buildSlotWrite(i, sv, newKey)
 			if err != nil {
 				return driver.ApplyResult{}, err
 			}
@@ -935,8 +995,8 @@ func (s *session) ApplyAPKeys(ctx context.Context, keys map[string]string) (driv
 			InterfaceID: def.ID,
 			IfName:      def.IfName,
 			Band:        def.Band,
-			SSID:        bv.SSID,
-			OldKey:      bv.Key,
+			SSID:        sv.SSID,
+			OldKey:      sv.Key,
 			NewKey:      newKey,
 		})
 	}
@@ -948,9 +1008,9 @@ func (s *session) ApplyAPKeys(ctx context.Context, keys map[string]string) (driv
 	for _, w := range writes {
 		_, uncertain, err := s.rpc(ctx, codeWrite, 0, w.body)
 		if err != nil {
-			id := bandDefs[w.def].ID
+			id := slotDefs[w.def].ID
 			if uncertain || appliedAny {
-				// Outcome unknown or the other band was already updated: the
+				// Outcome unknown or an earlier network was already updated: the
 				// orchestrator must read back and may need to roll back.
 				return driver.ApplyResult{Uncertain: true, Changes: changes},
 					fmt.Errorf("%w: %s update failed: %v", driver.ErrOutcomeUnknown, id, err)

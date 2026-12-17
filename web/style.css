@@ -225,6 +225,36 @@ form > input + label { margin-top: 12px; }
 
 .change-panel { border-color: #b9dcd7; }
 .change-panel > .section-head p { margin-top: 4px; max-width: 760px; font-size: 0.9rem; }
+.ssid-picker {
+  margin-top: 14px;
+  border: 1px solid #b9dcd7;
+  background: #f7fcfb;
+  border-radius: var(--radius-sm);
+  padding: 14px;
+}
+.ssid-picker-head {
+  display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; flex-wrap: wrap;
+}
+.ssid-picker-head p { font-size: 0.86rem; margin-top: 3px; max-width: 620px; }
+.ssid-picker-title { font-weight: 700; font-size: 0.94rem; }
+.ssid-picker-actions { display: flex; gap: 8px; flex-wrap: wrap; }
+.ssid-list {
+  display: grid; grid-template-columns: repeat(auto-fit, minmax(250px, 1fr)); gap: 8px;
+  margin-top: 12px;
+}
+.ssid-empty { font-size: 0.88rem; margin-top: 12px; }
+.ssid-option {
+  display: flex; align-items: flex-start; gap: 10px;
+  background: #fff; border: 1px solid var(--border); border-radius: var(--radius-sm);
+  padding: 9px 11px; margin: 0; cursor: pointer; font-weight: 400;
+  transition: border-color 0.15s, background 0.15s;
+}
+.ssid-option:has(input:checked) { border-color: var(--accent); background: var(--accent-soft); }
+.ssid-option input { margin-top: 3px; accent-color: var(--accent); width: 16px; height: 16px; flex: none; }
+.ssid-option-main { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.ssid-option-name { font-size: 0.93rem; word-break: break-word; }
+.ssid-option-meta { color: var(--muted); font-size: 0.8rem; font-weight: 400; }
+
 .mode-group { border: 0; padding: 0; margin: 14px 0 0; display: flex; flex-direction: column; gap: 10px; }
 .mode-group legend { font-weight: 700; font-size: 0.92rem; margin-bottom: 4px; padding: 0; }
 .mode-option {
@@ -254,6 +284,7 @@ form > input + label { margin-top: 12px; }
 #result-content { display: flex; flex-direction: column; gap: 14px; }
 .job-summary { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; font-size: 0.9rem; color: var(--muted); }
 .job-summary strong { color: var(--text); }
+.job-targets { font-size: 0.88rem; word-break: break-word; }
 .result-device {
   border: 1px solid var(--border); border-radius: var(--radius-sm);
   padding: 14px; background: var(--surface-2); display: flex; flex-direction: column; gap: 6px;
@@ -301,6 +332,7 @@ form > input + label { margin-top: 12px; }
   .form-grid { grid-template-columns: 1fr; }
   .device-head { flex-wrap: wrap; }
   .device-actions { width: 100%; padding-left: 30px; }
+  .ssid-list { grid-template-columns: 1fr; }
   h1 { font-size: 1.35rem; }
   .auth-card { padding: 22px; margin-top: 2vh; }
   .card { padding: 16px; }

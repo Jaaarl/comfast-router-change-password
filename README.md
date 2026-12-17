@@ -11,15 +11,15 @@ A small, memory-conscious web app for changing the WiFi passwords of routers and
 
 - Add a router/AP once (URL, admin username, admin password); credentials are encrypted at rest.
 - Shows device info, work mode, AP interfaces, and bridge/repeater uplink SSID.
-- One-click password change across selected devices:
+- **Per-SSID selection.** The change panel lists every enabled, password-protected SSID name available on the selected devices with a checkbox (`Select all` / `Clear` shortcuts included). Nothing is changed unless its SSID checkbox is checked. Unchecked SSIDs on the same router keep their current passwords, and the backend verifies they stayed unchanged.
+- One-click password change for the checked SSIDs across selected devices:
   - enter a custom password (8–63 printable ASCII characters), or
   - generate a unique 20-character password per device (recommended), or
   - generate one shared 20-character password for all selected devices.
-- Only **enabled, password-protected access point interfaces** are changed. Disabled SSIDs, hidden management SSIDs, LAN/WAN settings, and WDS/repeater uplink credentials are preserved.
+- Only **enabled, password-protected access point interfaces whose SSID is checked** are changed. Disabled SSIDs, hidden management SSIDs, LAN/WAN settings, and WDS/repeater uplink credentials are preserved.
 - **Unified / combined 2.4 GHz + 5 GHz WiFi mode is supported for both drivers.**
-  - On COMFAST, combined mode (`combine_wifi.enable=1`) is kept enabled and both bands of each unified SSID get the same password.
-  - On TP-Link, **Smart Connect** state is detected and preserved: when Smart Connect is on, both enabled host bands are updated together with one shared password and conflicting per-band passwords are rejected; when Smart Connect is off, the 2.4 GHz and 5 GHz host networks are updated independently (the app still sets the same new password on both enabled host networks in a one-click change) and Smart Connect is not enabled.
-  - Guest and IoT networks on TP-Link are left untouched.
+  - On COMFAST, combined mode (`combine_wifi.enable=1`) is kept enabled and both bands of each unified SSID get the same password; separate-band SSIDs can be targeted individually by SSID name.
+  - On TP-Link, **Smart Connect** state is detected and preserved: when Smart Connect is on, both enabled host bands form one unified host SSID/password (selecting that SSID changes both host bands and conflicting per-band passwords are rejected); guest and IoT BSSIDs remain independent and can be selected individually. When Smart Connect is off, host bands are independent too, and Smart Connect is never turned on by the app.
 - After saving, the app logs in again, waits for the device to come back, and verifies:
   - every targeted interface has the new key,
   - SSIDs and work mode are unchanged,
@@ -47,7 +47,13 @@ Verified live against **TP-Link Archer A6 4.0**, firmware **1.13.6 Build 240430 
 - A one-click change updated both host bands and verified the read-back (about 9 seconds including the stability check).
 - An independent read of the router's configuration blocks confirmed **only** the two host `cPskSecret` fields changed: Smart Connect stayed enabled, host SSIDs were unchanged, radio blocks, guest networks and IoT settings were untouched.
 - Rollback restored the previous host passwords and kept Smart Connect enabled. A full field-by-field comparison of the read blocks against the pre-test snapshot showed **0 differences**.
-- Smart Connect off mode (separate 2.4 GHz / 5 GHz host networks, per-band changes) is covered by the bundled protocol emulator tests; the router was left in its original Smart Connect state.
+- **Per-SSID selection (live):**
+  - With the router exposing a unified host SSID (2.4 + 5 GHz) and an active 2.4 GHz guest SSID alongside disabled 5 GHz guest and IoT networks, the app listed all six BSSID slots.
+  - Selecting **only the host SSID** changed only the two host blocks (`33|1,1,0` and `33|2,1,0` `cPskSecret`); the guest network stayed byte-for-byte unchanged. Rollback restored the original host keys.
+  - Selecting **only the guest SSID** (including a password containing `&` and spaces) changed only `33|1,2,0` `cPskSecret`; both host bands, the disabled networks, guest/IoT settings, Smart Connect and radio blocks were untouched. Rollback restored the guest key.
+  - A final full comparison against the baseline read showed **362 fields checked, 0 differences**.
+  - The web UI was driven in a headless browser: initially no SSID was checked and the change button was disabled; checking only the guest SSID showed “Change password · 1 SSID · 1 device”; submitting changed only the guest network; the rollback button restored it. No console errors.
+- Smart Connect off mode (separate 2.4 GHz / 5 GHz host networks, per-band changes) is covered by the bundled protocol emulator tests; the router was left in its original Smart Connect state and original passwords.
 
 ## Quick start
 
@@ -90,6 +96,9 @@ Flags:
 | `-ssid5g` | `TestWiFi_5G` | 5 GHz host SSID (only when Smart Connect is off) |
 | `-wifi-password` | `tplinkpassword` | WiFi key for enabled host bands |
 | `-enable-2g` / `-enable-5g` | `true` | Enable each host band |
+| `-guest-2g` / `-guest-5g` | `false` | Enable each guest network (to test per-SSID selection) |
+| `-guest-ssid2g` / `-guest-ssid5g` | `TestGuest` / `TestGuest_5G` | Guest SSID names |
+| `-guest-key` | `guestpassword` | Guest WiFi password |
 
 Add `http://127.0.0.1:8090` in WiFi Rotator with username `admin` and the emulator management password. For example, to emulate Smart Connect off with separate host networks:
 
@@ -156,7 +165,7 @@ All endpoints except `/api/status`, `/api/setup`, and `/api/login` require the s
 | POST | `/api/devices` | Add and probe a device |
 | DELETE | `/api/devices/{id}` | Remove a device from the app |
 | POST | `/api/devices/{id}/refresh` | Re-read device info and WiFi interfaces |
-| POST | `/api/change` | Run password change job (`device_ids`, `mode`, optional `password`) |
+| POST | `/api/change` | Run password change job (`device_ids`, `mode`, optional `password`, optional `ssids` array; when `ssids` is supplied only SSIDs with those exact names are changed, an empty array is rejected, omitted keeps legacy change-all behaviour) |
 | GET | `/api/jobs` | Recent jobs, newest first |
 | POST | `/api/jobs/{id}/rollback` | Roll back a change job |
 
@@ -191,23 +200,24 @@ The driver in `internal/drivers/tplink` targets the Archer A6 V4 (AC1200, firmwa
 4. `POST /?code=7&asyn=0&id=<token>` logs in; `POST /?code=16&asyn=0&id=<token>` with body `set <RSA(aesKey)>` registers a fresh per-session 16-digit AES-128 key/IV; `POST /?code=7&asyn=1&id=<token>` confirms the session.
 5. Regular RPC calls are `POST /?code=<code>&asyn=<asyn>&id=<token>` with body `sign=<hex>\r\ndata=<base64>`. `sign` is the RSA PKCS#1 v1.5 encryption (53-character chunks) of `k=<aesKey>&i=<aesIV>&s=<seq+len(data)>`; `data` is AES-128-CBC/PKCS#7 ciphertext of the plaintext block request. Responses are AES-encrypted framed text beginning with a numeric error code.
 6. Device identity is read from block `0|1,0,0` (`modelName`, `modelVer`, `hardVer`, `softVer`) and checked for Archer A6 before the driver accepts the device.
-7. One encrypted read fetches blocks `54|1,0,0` (Smart Connect enable), `33|1,1,0`/`32|1,0,0` (2.4 GHz host MBSSID + radio) and `33|2,1,0`/`32|2,0,0` (5 GHz host MBSSID + radio).
-8. `Snapshot`/`Info` expose the two host networks as `host_2g` and `host_5g`. `Info.Combined` and `Snapshot.Combine` mirror Smart Connect block `54`'s `enable` value. Enabled host networks with PSK security types (WPA2-PSK, WPA/WPA2 mixed, WPA3-SAE, WPA2/WPA3) and a non-empty key are changeable.
+7. One encrypted read fetches block `54|1,0,0` (Smart Connect enable), the six host/guest/IoT MBSSID blocks `33|<band>,{1,2,9},0`, and the two host radio basic blocks `32|<band>,0,0`.
+8. `Snapshot`/`Info` expose all six BSSID slots: `host_2g`, `host_5g`, `guest_2g`, `guest_5g`, `iot_2g`, `iot_5g` (each with band, SSID, security, enabled state and key). `Info.Combined` and `Snapshot.Combine` mirror Smart Connect block `54`'s `enable` value. Any enabled slot with a PSK security type (WPA2-PSK, WPA/WPA2 mixed, WPA3-SAE, WPA2/WPA3) and a non-empty key is changeable; disabled, open, WEP and enterprise slots are listed but not targetable.
 9. Password change writes complete, UI-shaped blocks back via `POST /?code=1&asyn=0&id=<token>`:
-   - `33|<band>,1,0` (full MBSSID block with only `cPskSecret` replaced by the new password) followed by `32|<band>,0,0` (the radio block re-sent unchanged), in the same field order the web UI uses;
-   - one write per band whose key differs: 2.4 GHz first, then 5 GHz.
+   - host: full MBSSID `33|<band>,1,0` (only `cPskSecret` replaced) followed by the host radio `32|<band>,0,0` (re-sent unchanged);
+   - guest/IoT: only the guest/IoT MBSSID block (e.g. `33|1,2,0`) with `cPskSecret` replaced; no radio block;
+   - field order matches the web UI's data model; only blocks for targeted SSIDs whose key differs are written.
 10. Smart Connect behaviour:
-    - **Smart Connect on:** any requested host interface is treated as the unified 2.4/5 GHz network. One password is applied to every enabled changeable host band; conflicting passwords in one request are rejected before writing; both bands are reported in `Changes` so rollback restores both. Block `54` is never written, so Smart Connect stays on.
-    - **Smart Connect off:** requested bands are changed independently; block `54` is never written, so Smart Connect stays off. A one-click job still targets both enabled host networks with the same new password, while rollback restores each band's previously recorded key (which may differ).
-11. Guest (`33|*|*,2,0`), IoT (`33|*|*,9,0`), radio channel/width and all other blocks are never written. Only `cPskSecret` differs in the MBSSID block.
-12. If the first band write succeeds and the second fails, or a response is ambiguous, the driver reports an uncertain outcome so the job runner verifies the read-back and preserves old keys for rollback.
+    - **Smart Connect on:** only the **host** 2.4/5 GHz network is unified. Requesting any host band applies one shared password to every enabled changeable host band, rejects conflicting host passwords, and reports both host bands in `Changes` so rollback restores both. Guest and IoT SSIDs remain independent and are written only when explicitly targeted.
+    - **Smart Connect off:** every requested host/guest/IoT BSSID is changed independently. Block `54` is never written, so Smart Connect stays on or off as it was.
+11. Per-SSID targeting is enforced in the job runner: the checked SSID names determine which interface IDs are sent to the driver; unchecked SSID slots are not written and are verified unchanged afterwards. Only `cPskSecret` differs in each targeted MBSSID block.
+12. If an earlier write succeeds and a later write fails, or a response is ambiguous, the driver reports an uncertain outcome so the job runner verifies the read-back and preserves old keys for rollback.
 13. Logout uses the encrypted RPC `code=11&asyn=0`.
 
 Notes and limitations:
 
-- Verified live on Archer A6 4.0 firmware 1.13.6 (Smart Connect on). The Smart Connect off path and edge cases are covered against the bundled protocol emulator.
-- WPA2/WPA3 PSK host networks with a non-empty key are changeable; open, WEP and enterprise (RADIUS) host networks are shown but not targeted.
-- Guest and IoT networks are not exposed as interfaces and are never modified.
+- Verified live on Archer A6 4.0 firmware 1.13.6 (Smart Connect on), including per-SSID changes targeting only the unified host SSID or only the guest 2.4 GHz SSID. Smart Connect off and IoT/guest edge cases are covered against the bundled protocol emulator.
+- WPA2/WPA3 PSK networks with a non-empty key are changeable; open, WEP and enterprise (RADIUS) networks are shown but not targeted.
+- Host `host_2g` and `host_5g` are unified when Smart Connect is on. Guest/IoT BSSIDs are independent per band and never automatically synchronised across bands; select each SSID name you want to update.
 - TP-Link allows one local management session at a time; avoid staying logged into the router's own web UI while rotating passwords.
 - The driver uses the HTTP (or self-signed HTTPS) management interface; the RSA/AES envelope is part of the router protocol, not a substitute for a trusted management network.
 
@@ -219,10 +229,10 @@ go vet ./...
 ```
 
 - `internal/drivers/comfast`: fake SHpack router tests for login, info, snapshot, separate-mode payload construction, key-only changes, idempotency, validation-before-write, combined-mode payload preservation, single-band request synchronization, combined-mode conflict rejection, combined rollback, save errors, uncertain outcomes, and session re-login.
-- `internal/drivers/tplink`: protocol emulator tests for login key exchange, wrong-password and unsupported-model rejection, Smart Connect on/off snapshots, unified change propagation and conflict rejection, independent per-band changes, idempotency, validation-before-write, special-character keys/SSIDs, write-failure outcomes, rollback and re-login after logout.
-- `internal/tplinkemu`: in-memory Archer A6 V4 SU/MER RPC emulator (challenge token, 1024-bit test RSA key exchange, AES-128-CBC encrypted RPC frames, signature/sequence validation, block reads/writes, Smart Connect, logout challenge rotation, write-failure injection).
-- `internal/store`: encryption-at-rest checks, master-key checks, device/job persistence.
-- `internal/server`: full HTTP flow with a fake driver — setup, CSRF, device add, change, verification, rollback, combined-mode change/rollback, post-save flap absorption by the stability check, auth/logout, secret-leak checks — plus end-to-end TP-Link Archer A6 V4 integration tests (real driver + protocol emulator, driver auto-detection with COMFAST registered first, Smart Connect on and off).
+- `internal/drivers/tplink`: protocol emulator tests for login key exchange, wrong-password and unsupported-model rejection, Smart Connect on/off snapshots, unified host change propagation and conflict rejection, independent per-band changes, **guest-only targeting with a special-character password leaving host bands untouched**, idempotency, validation-before-write, special-character keys/SSIDs, write-failure outcomes, rollback and re-login after logout.
+- `internal/tplinkemu`: in-memory Archer A6 V4 SU/MER RPC emulator (challenge token, 1024-bit test RSA key exchange, AES-128-CBC encrypted RPC frames, signature/sequence validation, host/guest/IoT block reads/writes, Smart Connect, logout challenge rotation, write-failure injection).
+- `internal/store`: encryption-at-rest checks, master-key checks, device/job persistence (including job target SSID lists).
+- `internal/server`: full HTTP flow with a fake driver — setup, CSRF, device add, change, **per-SSID selection (guest-only, host-only, empty selection, missing SSID) and targeted rollback**, combined-mode change/rollback, post-save flap absorption by the stability check, auth/logout, secret-leak checks — plus end-to-end TP-Link Archer A6 V4 integration tests (real driver + protocol emulator, driver auto-detection with COMFAST registered first, Smart Connect on/off, host-only and guest-only SSID targeting).
 
 ## Project layout
 
