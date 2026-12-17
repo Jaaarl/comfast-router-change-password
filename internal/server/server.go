@@ -37,6 +37,7 @@ type Server struct {
 	sessions *sessionManager
 	limiter  *loginLimiter
 	telegram *telegramService
+	refresh  *deviceRefreshState
 	mux      *http.ServeMux
 
 	openTimeout       time.Duration
@@ -53,6 +54,7 @@ func New(st *store.Store, reg *driver.Registry) *Server {
 		registry:          reg,
 		sessions:          newSessionManager(sessionTTL),
 		limiter:           newLoginLimiter(),
+		refresh:           newDeviceRefreshState(),
 		mux:               http.NewServeMux(),
 		openTimeout:       12 * time.Second,
 		callTimeout:       25 * time.Second,
@@ -88,6 +90,7 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("POST /api/devices", s.auth(true, s.handleAddDevice))
 	s.mux.HandleFunc("DELETE /api/devices/{id}", s.auth(true, s.handleDeleteDevice))
 	s.mux.HandleFunc("POST /api/devices/{id}/refresh", s.auth(true, s.handleRefreshDevice))
+	s.mux.HandleFunc("POST /api/devices/refresh-all", s.auth(true, s.handleRefreshAllDevices))
 
 	s.mux.HandleFunc("POST /api/change", s.auth(true, s.handleChange))
 	s.mux.HandleFunc("GET /api/jobs", s.auth(false, s.handleListJobs))
@@ -576,6 +579,8 @@ func (s *Server) handleAddDevice(w http.ResponseWriter, r *http.Request, _ sessi
 
 func (s *Server) handleDeleteDevice(w http.ResponseWriter, r *http.Request, _ session) {
 	id := r.PathValue("id")
+	unlock := s.lockDevice(id)
+	defer unlock()
 	if err := s.store.DeleteDevice(id); err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			writeError(w, http.StatusNotFound, "Device not found")
@@ -588,29 +593,28 @@ func (s *Server) handleDeleteDevice(w http.ResponseWriter, r *http.Request, _ se
 }
 
 func (s *Server) handleRefreshDevice(w http.ResponseWriter, r *http.Request, _ session) {
-	dev, ok := s.store.GetDevice(r.PathValue("id"))
+	id := r.PathValue("id")
+	dev, ok := s.store.GetDevice(id)
 	if !ok {
 		writeError(w, http.StatusNotFound, "Device not found")
 		return
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), s.openTimeout+s.callTimeout+5*time.Second)
-	defer cancel()
-	fresh, err := s.probeDevice(ctx, dev.BaseURL, dev.Username, dev.Password, "")
+	updated, err := s.refreshDevice(r.Context(), dev)
 	if err != nil {
-		dev.LastError = err.Error()
-		_ = s.store.SaveDevice(dev)
 		writeError(w, http.StatusBadGateway, err.Error())
 		return
 	}
-	dev.Info = fresh.Info
-	dev.Interfaces = fresh.Interfaces
-	dev.LastSeen = fresh.LastSeen
-	dev.LastError = ""
-	if err := s.store.SaveDevice(dev); err != nil {
-		writeError(w, http.StatusInternalServerError, "Could not save device: "+err.Error())
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]any{"device": dev})
+	writeJSON(w, http.StatusOK, map[string]any{"device": updated})
+}
+
+// handleRefreshAllDevices logs into every saved device and updates its stored
+// snapshot. Devices that cannot be reached are kept with LastError set; the
+// endpoint still returns 200 with the current device list and a failed count.
+func (s *Server) handleRefreshAllDevices(w http.ResponseWriter, r *http.Request, _ session) {
+	ctx, cancel := context.WithTimeout(r.Context(), refreshAllTimeout)
+	defer cancel()
+	devices, failed := s.refreshAllDevices(ctx)
+	writeJSON(w, http.StatusOK, map[string]any{"devices": devices, "failed": failed})
 }
 
 // ---- One-click change + rollback ----

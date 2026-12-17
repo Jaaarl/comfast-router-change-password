@@ -107,6 +107,10 @@
           <h2 id="devices-title">Devices</h2>
           <span id="device-count" class="pill"></span>
         </div>
+        <div id="refresh-all-banner" class="refresh-banner hidden" role="status" aria-live="polite">
+          <span class="spinner spinner-small" aria-hidden="true"></span>
+          <span>Refreshing saved devices… This can take a few seconds if a router is slow to respond.</span>
+        </div>
         <div id="devices-empty" class="empty hidden">
           <p><strong>No devices yet.</strong></p>
           <p class="muted">Add your first router or access point to get started.</p>
@@ -219,7 +223,7 @@
           </div>
           <div class="tg-commands">
             <strong>Bot commands (private chat):</strong>
-            <code>/change</code> start a password change (asks for your app password, SSID number(s), new password and confirmation) ·
+            <code>/change</code> start a password change (asks for your app password, refreshes all saved devices, then SSID number(s), new password and confirmation) ·
             <code>/cancel</code> abort · <code>/id</code> show chat/user IDs · <code>/help</code>
           </div>
           <p id="telegram-error" class="form-error hidden" role="alert"></p>

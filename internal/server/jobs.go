@@ -134,11 +134,7 @@ func (s *Server) executeChange(req changeParams) (store.Job, *apiError) {
 		if res.Status != "success" {
 			continue
 		}
-		if dev, ok := s.store.GetDevice(res.DeviceID); ok {
-			dev.LastSeen = res.FinishedAt
-			dev.LastError = ""
-			_ = s.store.SaveDevice(dev)
-		}
+		s.markDeviceSeenAfterJob(res.DeviceID, res.FinishedAt)
 	}
 	s.notifyTelegramJob(job)
 	return job, nil

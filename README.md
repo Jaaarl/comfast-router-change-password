@@ -11,6 +11,7 @@ A small, memory-conscious web app for changing the WiFi passwords of routers and
 
 - Add a router/AP once (URL, admin username, admin password); credentials are encrypted at rest.
 - Shows device info, work mode, AP interfaces, and bridge/repeater uplink SSID.
+- **Automatic device refresh.** Every time you sign in or open/reload the app dashboard, every saved device is re-probed so **Last seen**, firmware/model info and the current SSID/interface list reflect the router's live state. Failed probes keep the previous snapshot and show the error on the device card. Refresh passes run with at most 3 concurrent workers and are serialized with jobs on the same device; the manual per-device **Refresh** button remains available.
 - **Per-SSID selection.** The change panel lists every enabled, password-protected SSID name available on the selected devices with a checkbox (`Select all` / `Clear` shortcuts included). Nothing is changed unless its SSID checkbox is checked. Unchecked SSIDs on the same router keep their current passwords, and the backend verifies they stayed unchanged.
 - One-click password change for the checked SSIDs across selected devices:
   - enter a custom password (8–63 printable ASCII characters), or
@@ -29,7 +30,7 @@ A small, memory-conscious web app for changing the WiFi passwords of routers and
 - Job history with viewable/copyable passwords and rollback to previously recorded keys.
 - **Optional Telegram integration** (off by default; configured in the web UI):
   - After each password-change or rollback job, sends the new (or restored) WiFi passwords for successful/unverified changes **only to the configured Telegram group chat**. Failed/unverified states are labelled; old passwords and admin credentials are never included.
-  - A Telegram bot command flow in a **private chat** can change a selected SSID's password: `/change` asks for the app password first, then lists the available SSIDs by number, asks for the new WiFi password, and waits for explicit confirmation before running the same verified/rollback-capable job runner as the web UI.
+  - A Telegram bot command flow in a **private chat** can change a selected SSID's password: `/change` asks for the app password first, then **refreshes every saved device** (showing its current SSIDs and skipping devices that fail to refresh), lists the available SSIDs by number, asks for the new WiFi password, and waits for explicit confirmation before running the same verified/rollback-capable job runner as the web UI.
   - The bot only accepts `/change` in private chats (group chats can only use `/id` for setup). App-password attempts are rate-limited (5 failures per Telegram user per 10 minutes), authorization expires after 10 minutes, failed attempts and password-echo prevention are built in, and an optional Telegram user-ID allowlist restricts who can start `/change`.
   - Bot commands are `/change`, `/cancel`, `/id`, and `/help`.
 - App login with PBKDF2-hashed password, server-side sessions, CSRF protection, login rate limiting, and security headers.
@@ -95,9 +96,10 @@ Telegram support is disabled until you configure it in the app's **Telegram inte
    - Save, then use **Send test message to group** to verify the bot can post to the configured group. The status badge shows the connected bot username once polling starts.
 4. In a **private chat** with the bot, send `/change`:
    1. Send your app password when asked (the bot tries to delete that message; it is not stored).
-   2. Reply with the SSID number(s) to change (for example `1,3` or `all`).
-   3. Send the new WiFi password (8–63 printable ASCII characters).
-   4. Reply `yes` to apply, or `/cancel` at any step to abort.
+   2. The bot refreshes every saved device and lists the reachable SSIDs with their numbers. A warning is shown if any saved device could not be refreshed (those devices are skipped until they are back online).
+   3. Reply with the SSID number(s) to change (for example `1,3` or `all`).
+   4. Send the new WiFi password (8-63 printable ASCII characters).
+   5. Reply `yes` to apply, or `/cancel` at any step to abort.
 
    The private-chat confirmation does not echo passwords; the new passwords are posted only to the configured notification group. `/id` shows your chat/user IDs, and `/help` lists commands. `/change` is refused in group chats, and group messages never trigger password changes.
 
@@ -160,7 +162,7 @@ Then open `http://<pi-ip>:8080/` and complete first-run setup.
 
 - Single static binary (~8 MB on disk), no Node/Python runtime, no database server, no headless browser.
 - Encrypted JSON store in memory; secrets encrypted with AES-256-GCM using `master.key` (32 random bytes, mode `0600`; the data directory is mode `0700`).
-- Device jobs run with at most **3 concurrent workers**, short HTTP timeouts, and a 2-minute cap per device.
+- Device jobs and full refresh passes run with at most **3 concurrent workers**, short HTTP timeouts, and a 2-minute cap per device. Per-device locks prevent refresh and change jobs from opening competing admin sessions on the same router at once.
 - The provided `deploy/wifirotate.service` sets `MemoryHigh=96M`, `MemoryMax=128M`, and `GOMEMLIMIT=80MiB`.
 - Telegram is off by default. When enabled, it adds one outbound long-polling goroutine and one notification worker; update batches, pending bot flows (max 100), the auth-failure map, the notification queue (16 jobs) and Telegram-triggered change jobs (one at a time) are all bounded. Messages are capped below Telegram's 4096-character limit and the bot token is encrypted at rest.
 - Frontend is three small embedded files (HTML/CSS/JS) with no framework or external assets.
@@ -195,7 +197,8 @@ All endpoints except `/api/status`, `/api/setup`, and `/api/login` require the s
 | GET | `/api/devices` | List managed devices |
 | POST | `/api/devices` | Add and probe a device |
 | DELETE | `/api/devices/{id}` | Remove a device from the app |
-| POST | `/api/devices/{id}/refresh` | Re-read device info and WiFi interfaces |
+| POST | `/api/devices/{id}/refresh` | Re-read one device's info and WiFi interfaces |
+| POST | `/api/devices/refresh-all` | Refresh every saved device; returns `devices` and `failed` count (probe failures are stored on each device's `last_error`) |
 | POST | `/api/change` | Run password change job (`device_ids`, `mode`, optional `password`, optional `ssids` array; when `ssids` is supplied only SSIDs with those exact names are changed, an empty array is rejected, omitted keeps legacy change-all behaviour) |
 | GET | `/api/jobs` | Recent jobs, newest first |
 | POST | `/api/jobs/{id}/rollback` | Roll back a change job |
@@ -266,8 +269,8 @@ go vet ./...
 - `internal/drivers/tplink`: protocol emulator tests for login key exchange, wrong-password and unsupported-model rejection, Smart Connect on/off snapshots, unified host change propagation and conflict rejection, independent per-band changes, **guest-only targeting with a special-character password leaving host bands untouched**, idempotency, validation-before-write, special-character keys/SSIDs, write-failure outcomes, rollback and re-login after logout.
 - `internal/tplinkemu`: in-memory Archer A6 V4 SU/MER RPC emulator (challenge token, 1024-bit test RSA key exchange, AES-128-CBC encrypted RPC frames, signature/sequence validation, host/guest/IoT block reads/writes, Smart Connect, logout challenge rotation, write-failure injection).
 - `internal/store`: encryption-at-rest checks, master-key checks, device/job persistence (including job target SSID lists), and Telegram settings persistence/encryption (token never in plaintext, blank-token preservation, runtime reset on token change).
-- `internal/server`: full HTTP flow with a fake driver — setup, CSRF, device add, change, **per-SSID selection (guest-only, host-only, empty selection, missing SSID) and targeted rollback**, combined-mode change/rollback, post-save flap absorption by the stability check, auth/logout, secret-leak checks — plus end-to-end TP-Link Archer A6 V4 integration tests (real driver + protocol emulator, driver auto-detection with COMFAST registered first, Smart Connect on/off, host-only and guest-only SSID targeting).
-- `internal/server` Telegram tests use a fake Bot API server (no real Telegram network access): settings validation/masking, group-only test message, token redaction, blank-token update, full `/change` conversation (allowlist, app-password rejection/rate limiting, numbered SSID selection, slash-prefixed input, new-password validation, no echo, confirmation, duplicate-confirmation protection, group `/id` but no group changes), HTTP change/rollback notifications to the configured group only, no notifications when disabled, formatting/truncation, HTML escaping, old-key omission, and failed-device password omission.
+- `internal/server`: full HTTP flow with a fake driver - setup, CSRF, device add, change, **per-SSID selection (guest-only, host-only, empty selection, missing SSID) and targeted rollback**, combined-mode change/rollback, post-save flap absorption by the stability check, auth/logout, secret-leak checks, **refresh-all endpoint (CSRF, live SSID/snapshot update, Last seen advance, offline failure preserving the previous snapshot, recovery)**, plus end-to-end TP-Link Archer A6 V4 integration tests (real driver + protocol emulator, driver auto-detection with COMFAST registered first, Smart Connect on/off, host-only and guest-only SSID targeting).
+- `internal/server` Telegram tests use a fake Bot API server (no real Telegram network access): settings validation/masking, group-only test message, token redaction, blank-token update, full `/change` conversation (allowlist, app-password rejection/rate limiting, numbered SSID selection, slash-prefixed input, new-password validation, no echo, confirmation, duplicate-confirmation protection, group `/id` but no group changes), **all-device refresh after the app password (live SSID appears, Last seen updates, offline devices are skipped with a warning)**, HTTP change/rollback notifications to the configured group only, no notifications when disabled, formatting/truncation, HTML escaping, old-key omission, and failed-device password omission.
 
 ## Project layout
 

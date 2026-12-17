@@ -519,8 +519,9 @@ func telegramHelpText() string {
 		"<b>Change WiFi password (private chat only):</b>\n" +
 		"1. Send /change\n" +
 		"2. Send your app password when asked\n" +
-		"3. Choose the SSID number(s) you want to update\n" +
-		"4. Send the new WiFi password and confirm\n\n" +
+		"3. The bot refreshes all saved devices and lists their current SSIDs\n" +
+		"4. Choose the SSID number(s) you want to update\n" +
+		"5. Send the new WiFi password and confirm\n\n" +
 		"Commands:\n" +
 		"/change — start a password change (asks for your app password)\n" +
 		"/cancel — abort the current flow\n" +
@@ -771,12 +772,21 @@ func (t *telegramService) handleFlowMessage(client *tgClient, cfg store.Telegram
 			return
 		}
 
+		t.reply(client, chatID, "🔄 App password accepted. Refreshing all saved devices to get the latest SSIDs…")
+		refreshCtx, cancelRefresh := context.WithTimeout(context.Background(), refreshAllTimeout)
+		_, failed := t.srv.refreshAllDevices(refreshCtx)
+		cancelRefresh()
+		now = time.Now()
 		choices := t.srv.telegramSSIDChoices()
 		if len(choices) == 0 {
 			t.mu.Lock()
 			delete(t.flows, chatID)
 			t.mu.Unlock()
-			t.reply(client, chatID, "No enabled, password-protected SSIDs are available. Refresh your devices in the web app first, then send /change again.")
+			if failed > 0 {
+				t.reply(client, chatID, fmt.Sprintf("Refreshed saved devices, but no reachable device has an enabled, password-protected SSID (%d device(s) could not be refreshed). Check the web app, then send /change again.", failed))
+			} else {
+				t.reply(client, chatID, "No enabled, password-protected SSIDs are available. Refresh your devices in the web app first, then send /change again.")
+			}
 			return
 		}
 		authUntil := now.Add(telegramAuthWindow)
@@ -789,7 +799,11 @@ func (t *telegramService) handleFlowMessage(client *tgClient, cfg store.Telegram
 			f.Available = choices
 		}
 		t.mu.Unlock()
-		t.reply(client, chatID, "✅ Authorized for 10 minutes.\n\n"+formatTargetPrompt(choices))
+		header := "✅ Authorized for 10 minutes.\n\n"
+		if failed > 0 {
+			header = fmt.Sprintf("⚠️ %d saved device(s) could not be refreshed and were skipped.\n\n", failed) + header
+		}
+		t.reply(client, chatID, header+formatTargetPrompt(choices))
 
 	case flowAwaitTargets:
 		t.mu.Lock()
@@ -975,6 +989,11 @@ func (s *Server) telegramSSIDChoices() []telegramSSIDOption {
 	var order []string
 	byName := make(map[string]*telegramSSIDOption)
 	for _, dev := range s.store.ListDevices() {
+		// Devices whose latest refresh failed are skipped so the bot never
+		// offers an SSID list from a stale snapshot.
+		if dev.LastError != "" {
+			continue
+		}
 		devName := strings.TrimSpace(dev.Name)
 		if devName == "" {
 			devName = dev.BaseURL
@@ -1020,6 +1039,9 @@ func (s *Server) telegramSSIDChoices() []telegramSSIDOption {
 
 func (s *Server) telegramDevicesForSSIDs(selected map[string]bool) (ids []string, names []string) {
 	for _, dev := range s.store.ListDevices() {
+		if dev.LastError != "" {
+			continue
+		}
 		matched := false
 		for _, iface := range dev.Interfaces {
 			if iface.Enabled && iface.CanChangeKey && iface.SSID != "" && selected[iface.SSID] {

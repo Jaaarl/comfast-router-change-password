@@ -194,6 +194,12 @@ form > input + label { margin-top: 12px; }
   background: var(--surface); border: 1px dashed #c4cfdd; border-radius: var(--radius);
   padding: 24px; text-align: center;
 }
+.refresh-banner {
+  display: flex; align-items: center; gap: 10px;
+  background: var(--info-soft); color: #2b4a6d;
+  border: 1px solid #c9d9f2; border-radius: var(--radius-sm);
+  padding: 10px 13px; margin-bottom: 12px; font-size: 0.9rem;
+}
 .stack { display: flex; flex-direction: column; gap: 14px; }
 
 .device-card { padding: 18px 20px; display: flex; flex-direction: column; gap: 12px; }

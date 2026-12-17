@@ -734,6 +734,106 @@ func TestTelegramNotifiesGroupForWebChangeAndRollback(t *testing.T) {
 	}
 }
 
+func TestTelegramChangeRefreshesAllDevicesBeforeListingSSIDs(t *testing.T) {
+	a, tg, _ := newTelegramTestApp(t, true)
+	a.waitTelegramConnected(t, tg)
+
+	// Make the stored snapshot stale and timestamp old.
+	devs := a.st.ListDevices()
+	if len(devs) != 1 {
+		t.Fatalf("expected 1 device, got %d", len(devs))
+	}
+	dev := devs[0]
+	oldSeen := time.Now().UTC().Add(-time.Hour)
+	dev.LastSeen = oldSeen
+	dev.LastError = "old stale error"
+	if err := a.st.SaveDevice(dev); err != nil {
+		t.Fatalf("SaveDevice: %v", err)
+	}
+
+	// Rename a live SSID and change its enabled state behind the app's back.
+	a.dev.mu.Lock()
+	for i := range a.dev.interfaces {
+		if a.dev.interfaces[i].ID == "wlan_guest" {
+			a.dev.interfaces[i].SSID = "GuestNet Live"
+		}
+	}
+	beforeOpens := a.dev.openCalls
+	a.dev.mu.Unlock()
+
+	dispatchTelegramUpdate(t, a, tg, privateTGUpdate(111, 40, "/change"))
+	requireLastContains(t, tg, "111", "app password")
+	dispatchTelegramUpdate(t, a, tg, privateTGUpdate(111, 41, "test-app-password"))
+
+	// The bot should refresh every device, then list the live SSID rather than
+	// the stale stored one.
+	prompt := requireLastContains(t, tg, "111", "Authorized for 10 minutes", "<b>GuestNet Live</b>", "<b>HomeNet</b>")
+	if strings.Contains(prompt.Text, "<b>GuestNet</b>") {
+		t.Fatalf("prompt still shows stale SSID:\n%s", prompt.Text)
+	}
+	progress := false
+	for _, m := range tg.snapshot() {
+		if m.ChatID == "111" && strings.Contains(m.Text, "Refreshing all saved devices") {
+			progress = true
+		}
+	}
+	if !progress {
+		t.Fatalf("bot did not announce the all-device refresh: %+v", tg.snapshot())
+	}
+	a.dev.mu.Lock()
+	afterOpens := a.dev.openCalls
+	a.dev.mu.Unlock()
+	if afterOpens <= beforeOpens {
+		t.Fatalf("router was not probed during Telegram /change: openCalls %d -> %d", beforeOpens, afterOpens)
+	}
+	stored, ok := a.st.GetDevice(dev.ID)
+	if !ok {
+		t.Fatal("device missing after refresh")
+	}
+	if stored.LastError != "" || !stored.LastSeen.After(oldSeen) {
+		t.Fatalf("stored device not refreshed: lastSeen=%v lastError=%q", stored.LastSeen, stored.LastError)
+	}
+	foundLive := false
+	for _, iface := range stored.Interfaces {
+		if iface.ID == "wlan_guest" && iface.SSID == "GuestNet Live" {
+			foundLive = true
+		}
+	}
+	if !foundLive {
+		t.Fatalf("stored snapshot not refreshed from router: %+v", stored.Interfaces)
+	}
+	if jobs := a.st.ListJobs(10); len(jobs) != 0 {
+		t.Fatalf("refresh alone must not create a change job: %+v", jobs)
+	}
+	dispatchTelegramUpdate(t, a, tg, privateTGUpdate(111, 42, "/cancel"))
+	requireLastContains(t, tg, "111", "Cancelled.")
+
+	// If the single device cannot be refreshed, its stale SSIDs must not be
+	// offered and the flow must be aborted with a clear message.
+	a.dev.mu.Lock()
+	a.dev.failNextOpens = 1
+	a.dev.mu.Unlock()
+	dispatchTelegramUpdate(t, a, tg, privateTGUpdate(111, 43, "/change"))
+	requireLastContains(t, tg, "111", "app password")
+	dispatchTelegramUpdate(t, a, tg, privateTGUpdate(111, 44, "test-app-password"))
+	requireLastContains(t, tg, "111", "could not be refreshed", "no reachable device")
+	stored, _ = a.st.GetDevice(dev.ID)
+	if !strings.Contains(stored.LastError, "temporarily unreachable") {
+		t.Fatalf("failed Telegram refresh did not store last_error: %q", stored.LastError)
+	}
+	// Flow is over: sending a number starts no selection.
+	dispatchTelegramUpdate(t, a, tg, privateTGUpdate(111, 45, "1"))
+	requireLastContains(t, tg, "111", "Send /change to start changing")
+
+	// A later /change refreshes successfully again and lists live SSIDs.
+	dispatchTelegramUpdate(t, a, tg, privateTGUpdate(111, 46, "/change"))
+	requireLastContains(t, tg, "111", "app password")
+	dispatchTelegramUpdate(t, a, tg, privateTGUpdate(111, 47, "test-app-password"))
+	requireLastContains(t, tg, "111", "Authorized for 10 minutes", "<b>GuestNet Live</b>")
+	dispatchTelegramUpdate(t, a, tg, privateTGUpdate(111, 48, "/cancel"))
+	requireLastContains(t, tg, "111", "Cancelled.")
+}
+
 func TestTelegramJobNotificationFormatting(t *testing.T) {
 	job := store.Job{
 		Kind: "change", Status: "success", Mode: "custom",

@@ -78,6 +78,11 @@ func (s *Server) runDeviceChange(ctx context.Context, dev store.Device, rollback
 		return res
 	}
 
+	// Serialize with refreshes (and other jobs) on the same device so only one
+	// local management session is used at a time.
+	unlock := s.lockDevice(dev.ID)
+	defer unlock()
+
 	d, ok := s.registry.Get(dev.DriverID)
 	if !ok {
 		return fail("driver is not available: " + dev.DriverID)

@@ -174,7 +174,21 @@
 
   async function enterDashboard() {
     setView('dashboard');
-    await loadDashboard();
+    // Refresh every saved device on login, page reopen and session resume so
+    // Last seen and the SSID list reflect the routers' current state.
+    var refreshError = '';
+    show($('refresh-all-banner'), true);
+    try {
+      await api('/api/devices/refresh-all', { method: 'POST', body: {} });
+    } catch (e) {
+      refreshError = e.message;
+    } finally {
+      show($('refresh-all-banner'), false);
+    }
+    if (state.view === 'dashboard') {
+      await loadDashboard();
+      if (refreshError) toast('Could not refresh saved devices: ' + refreshError, true);
+    }
   }
 
   async function handleSetup(ev) {
