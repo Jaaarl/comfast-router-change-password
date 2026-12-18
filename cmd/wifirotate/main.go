@@ -14,6 +14,7 @@ import (
 
 	"wifirotate/internal/driver"
 	"wifirotate/internal/drivers/comfast"
+	"wifirotate/internal/drivers/openwrt"
 	"wifirotate/internal/drivers/tplink"
 	"wifirotate/internal/server"
 	"wifirotate/internal/store"
@@ -31,6 +32,7 @@ func main() {
 	reg := driver.NewRegistry()
 	reg.Register(comfast.New())
 	reg.Register(tplink.New())
+	reg.Register(openwrt.New())
 
 	app := server.New(st, reg)
 	bgCtx, bgCancel := context.WithCancel(context.Background())
