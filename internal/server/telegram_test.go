@@ -24,15 +24,22 @@ const (
 )
 
 type fakeTGSent struct {
-	MessageID int64
-	ChatID    string
-	Text      string
-	ParseMode string
+	MessageID   int64
+	ChatID      string
+	Text        string
+	ParseMode   string
+	ReplyMarkup json.RawMessage
 }
 
 type fakeTGDelete struct {
 	ChatID    string
 	MessageID int64
+	Text      string
+}
+
+type fakeTGAnswer struct {
+	ID   string
+	Text string
 }
 
 type fakeTelegramAPI struct {
@@ -45,6 +52,7 @@ type fakeTelegramAPI struct {
 	nextMessageID  int64
 	messages       []fakeTGSent
 	deletes        []fakeTGDelete
+	answers        []fakeTGAnswer
 	getMeCalls     int
 	getUpdatesCall int
 	failSendOnce   string
@@ -102,10 +110,12 @@ func (f *fakeTelegramAPI) handle(w http.ResponseWriter, r *http.Request) {
 	}
 	body, _ := io.ReadAll(io.LimitReader(r.Body, 1<<20))
 	var req struct {
-		ChatID    json.RawMessage `json:"chat_id"`
-		Text      string          `json:"text"`
-		ParseMode string          `json:"parse_mode"`
-		MessageID int64           `json:"message_id"`
+		ChatID          json.RawMessage `json:"chat_id"`
+		Text            string          `json:"text"`
+		ParseMode       string          `json:"parse_mode"`
+		MessageID       int64           `json:"message_id"`
+		ReplyMarkup     json.RawMessage `json:"reply_markup"`
+		CallbackQueryID string          `json:"callback_query_id"`
 	}
 	_ = json.Unmarshal(body, &req)
 
@@ -135,15 +145,69 @@ func (f *fakeTelegramAPI) handle(w http.ResponseWriter, r *http.Request) {
 		}
 		f.nextMessageID++
 		msgID := f.nextMessageID
-		f.messages = append(f.messages, fakeTGSent{MessageID: msgID, ChatID: chatID, Text: req.Text, ParseMode: req.ParseMode})
+		f.messages = append(f.messages, fakeTGSent{
+			MessageID: msgID, ChatID: chatID, Text: req.Text,
+			ParseMode: req.ParseMode, ReplyMarkup: append(json.RawMessage(nil), req.ReplyMarkup...),
+		})
 		f.mu.Unlock()
 		fakeTGJSON(w, http.StatusOK, map[string]any{"ok": true, "result": map[string]any{
 			"message_id": msgID, "date": time.Now().Unix(), "text": "sent",
 			"chat": map[string]any{"id": chatID, "type": "private"},
 		}})
-	case "deleteMessage":
+	case "editMessageText":
+		chatID := fakeTGChatID(req.ChatID)
 		f.mu.Lock()
-		f.deletes = append(f.deletes, fakeTGDelete{ChatID: fakeTGChatID(req.ChatID), MessageID: req.MessageID})
+		found := false
+		for i := range f.messages {
+			if f.messages[i].MessageID == req.MessageID && f.messages[i].ChatID == chatID {
+				f.messages[i].Text = req.Text
+				f.messages[i].ParseMode = req.ParseMode
+				f.messages[i].ReplyMarkup = append(json.RawMessage(nil), req.ReplyMarkup...)
+				found = true
+			}
+		}
+		f.mu.Unlock()
+		if !found {
+			fakeTGJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error_code": 400, "description": "message to edit not found"})
+			return
+		}
+		fakeTGJSON(w, http.StatusOK, map[string]any{"ok": true, "result": map[string]any{
+			"message_id": req.MessageID, "text": req.Text,
+			"chat": map[string]any{"id": chatID, "type": "private"},
+		}})
+	case "editMessageReplyMarkup":
+		chatID := fakeTGChatID(req.ChatID)
+		f.mu.Lock()
+		found := false
+		for i := range f.messages {
+			if f.messages[i].MessageID == req.MessageID && f.messages[i].ChatID == chatID {
+				f.messages[i].ReplyMarkup = append(json.RawMessage(nil), req.ReplyMarkup...)
+				found = true
+			}
+		}
+		f.mu.Unlock()
+		if !found {
+			fakeTGJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error_code": 400, "description": "message to edit not found"})
+			return
+		}
+		fakeTGJSON(w, http.StatusOK, map[string]any{"ok": true, "result": true})
+	case "answerCallbackQuery":
+		f.mu.Lock()
+		f.answers = append(f.answers, fakeTGAnswer{ID: req.CallbackQueryID, Text: req.Text})
+		f.mu.Unlock()
+		fakeTGJSON(w, http.StatusOK, map[string]any{"ok": true, "result": true})
+	case "deleteMessage":
+		chatID := fakeTGChatID(req.ChatID)
+		f.mu.Lock()
+		text := ""
+		for i := range f.messages {
+			if f.messages[i].ChatID == chatID && f.messages[i].MessageID == req.MessageID {
+				text = f.messages[i].Text
+				f.messages = append(f.messages[:i], f.messages[i+1:]...)
+				break
+			}
+		}
+		f.deletes = append(f.deletes, fakeTGDelete{ChatID: chatID, MessageID: req.MessageID, Text: text})
 		f.mu.Unlock()
 		fakeTGJSON(w, http.StatusOK, map[string]any{"ok": true, "result": true})
 	default:
@@ -161,6 +225,23 @@ func (f *fakeTelegramAPI) deleteSnapshot() []fakeTGDelete {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return append([]fakeTGDelete(nil), f.deletes...)
+}
+
+func (f *fakeTelegramAPI) answerSnapshot() []fakeTGAnswer {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]fakeTGAnswer(nil), f.answers...)
+}
+
+func (f *fakeTelegramAPI) messageByID(chatID string, messageID int64) (fakeTGSent, bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, m := range f.messages {
+		if m.ChatID == chatID && m.MessageID == messageID {
+			return m, true
+		}
+	}
+	return fakeTGSent{}, false
 }
 
 func (f *fakeTelegramAPI) lastTo(chatID string) (fakeTGSent, bool) {
@@ -268,6 +349,47 @@ func groupTGUpdate(chatID, userID, msgID int64, text string) tgUpdate {
 			Chat: tgChat{ID: chatID, Type: "group", Title: "Test Group"}, Text: text,
 		},
 	}
+}
+
+func callbackTGUpdate(userID, msgID int64, data string) tgUpdate {
+	return tgUpdate{
+		UpdateID: msgID,
+		CallbackQuery: &tgCallbackQuery{
+			ID:   fmt.Sprintf("cb-%d-%s", msgID, data),
+			From: &tgUser{ID: userID, FirstName: "Tester"},
+			Message: &tgMessage{
+				MessageID: msgID,
+				Chat:      tgChat{ID: userID, Type: "private"},
+				Text:      "prompt",
+			},
+			Data: data,
+		},
+	}
+}
+
+func decodeInlineKeyboard(t *testing.T, raw json.RawMessage) tgInlineKeyboardMarkup {
+	t.Helper()
+	var kb tgInlineKeyboardMarkup
+	if len(raw) == 0 {
+		return kb
+	}
+	if err := json.Unmarshal(raw, &kb); err != nil {
+		t.Fatalf("invalid reply_markup in test: %v (%s)", err, raw)
+	}
+	return kb
+}
+
+func findCallbackData(t *testing.T, kb tgInlineKeyboardMarkup, textContains string) string {
+	t.Helper()
+	for _, row := range kb.InlineKeyboard {
+		for _, btn := range row {
+			if strings.Contains(btn.Text, textContains) {
+				return btn.CallbackData
+			}
+		}
+	}
+	t.Fatalf("no inline button containing %q in %+v", textContains, kb)
+	return ""
 }
 
 func requireLastContains(t *testing.T, tg *fakeTelegramAPI, chatID string, wants ...string) fakeTGSent {
@@ -424,7 +546,10 @@ func TestTelegramBotChangeFlowRequiresAppPasswordAndNotifiesGroupOnly(t *testing
 	// Correct app password (raw message text) authorizes and lists SSIDs.
 	const correctPasswordMsgID = int64(1005)
 	dispatchTelegramUpdate(t, a, tg, privateTGUpdate(111, correctPasswordMsgID, "test-app-password"))
-	requireLastContains(t, tg, "111", "Authorized for 10 minutes", "1. <b>HomeNet</b>", "2. <b>GuestNet</b>", "Reply with number(s)")
+	prompt := requireLastContains(t, tg, "111", "Authorized for 10 minutes", "1. <b>HomeNet</b>", "2. <b>GuestNet</b>", "Tap the SSID button below")
+	if strings.Contains(prompt.Text, "Reply with number(s)") {
+		t.Fatalf("prompt still tells the user to reply with numbers:\n%s", prompt.Text)
+	}
 
 	// The bot makes a best-effort attempt to delete the app-password message.
 	foundDelete := false
@@ -452,21 +577,24 @@ func TestTelegramBotChangeFlowRequiresAppPasswordAndNotifiesGroupOnly(t *testing
 
 	// Valid new password is acknowledged without echoing it, then confirmed.
 	dispatchTelegramUpdate(t, a, tg, privateTGUpdate(111, 8, "BotGuestPass1"))
-	confirmMsg := requireLastContains(t, tg, "111", "Confirm password change", "Target SSID(s): GuestNet", "13 characters")
+	confirmMsg := requireLastContains(t, tg, "111", "Confirm password change", "Target SSID(s): GuestNet", "13 characters", "Tap a button below to confirm or cancel")
 	if strings.Contains(confirmMsg.Text, "BotGuestPass1") {
 		t.Fatalf("confirmation prompt echoed the new password: %s", confirmMsg.Text)
+	}
+	if strings.Contains(confirmMsg.Text, "Reply") && strings.Contains(confirmMsg.Text, "yes") {
+		t.Fatalf("confirmation prompt still tells the user to reply yes:\n%s", confirmMsg.Text)
 	}
 
 	// Unrecognised confirmation does not run the job.
 	dispatchTelegramUpdate(t, a, tg, privateTGUpdate(111, 9, "maybe"))
-	requireLastContains(t, tg, "111", "Reply \"yes\" to apply")
+	requireLastContains(t, tg, "111", "Tap the Yes or Cancel button below")
 	if len(a.st.ListJobs(10)) != 0 {
 		t.Fatal("unconfirmed request must not create a job")
 	}
 
-	// Confirm and wait for the job plus group notification and private summary.
+	// Confirm (typed yes still works) and wait for the job plus group
+	// notification and private summary.
 	dispatchTelegramUpdate(t, a, tg, privateTGUpdate(111, 10, "yes"))
-	requireLastContains(t, tg, "111", "Applying password change")
 
 	tg.waitFor(4*time.Second, "group notification with new password", func(msgs []fakeTGSent) bool {
 		for _, m := range msgs {
@@ -484,6 +612,15 @@ func TestTelegramBotChangeFlowRequiresAppPasswordAndNotifiesGroupOnly(t *testing
 		}
 		return false
 	})
+	foundApplyingDelete := false
+	for _, d := range tg.deleteSnapshot() {
+		if d.ChatID == "111" && strings.Contains(d.Text, "Applying password change") {
+			foundApplyingDelete = true
+		}
+	}
+	if !foundApplyingDelete {
+		t.Fatalf("applying message was not deleted after completion: %+v", tg.deleteSnapshot())
+	}
 
 	// The new password must appear exactly once and only in the configured
 	// group chat. No old/admin/uplink secrets may appear in any message.
@@ -492,7 +629,7 @@ func TestTelegramBotChangeFlowRequiresAppPasswordAndNotifiesGroupOnly(t *testing
 	for _, m := range tg.snapshot() {
 		if m.ChatID == testTelegramGroup && strings.Contains(m.Text, "BotGuestPass1") {
 			for _, want := range []string{
-				"<code>BotGuestPass1</code>", "GuestNet", "New password", "Selected SSIDs: GuestNet", "Success",
+				"<code>BotGuestPass1</code>", "GuestNet", "Password: <code>BotGuestPass1</code>", "Selected SSIDs: GuestNet", "Success",
 			} {
 				if !strings.Contains(m.Text, want) {
 					t.Errorf("group notification missing %q:\n%s", want, m.Text)
@@ -615,6 +752,173 @@ func TestTelegramBotChangeFlowRequiresAppPasswordAndNotifiesGroupOnly(t *testing
 	}
 }
 
+func TestTelegramInlineButtonsSelectSSIDAndConfirm(t *testing.T) {
+	a, tg, _ := newTelegramTestApp(t, true)
+	a.waitTelegramConnected(t, tg)
+
+	dispatchTelegramUpdate(t, a, tg, privateTGUpdate(111, 1001, "/change"))
+	requireLastContains(t, tg, "111", "app password")
+	dispatchTelegramUpdate(t, a, tg, privateTGUpdate(111, 1002, "test-app-password"))
+	prompt := requireLastContains(t, tg, "111", "Choose the SSID(s) to change", "1. <b>HomeNet</b>", "2. <b>GuestNet</b>", "Tap the SSID button below")
+	if strings.Contains(prompt.Text, "Reply with number(s)") {
+		t.Fatalf("selection prompt still tells the user to reply with numbers:\n%s", prompt.Text)
+	}
+
+	kb := decodeInlineKeyboard(t, prompt.ReplyMarkup)
+	guestData := findCallbackData(t, kb, "GuestNet")
+	cancelData := findCallbackData(t, kb, "Cancel")
+	if guestData == "" || cancelData == "" {
+		t.Fatalf("SSID inline keyboard missing expected buttons: %+v", kb)
+	}
+	for _, row := range kb.InlineKeyboard {
+		for _, btn := range row {
+			if strings.Contains(btn.Text, "Done") || strings.Contains(btn.Text, "Select all") {
+				t.Fatalf("old multi-select button still present: %+v", btn)
+			}
+		}
+	}
+
+	// Tapping one SSID button immediately selects it and advances.
+	dispatchTelegramUpdate(t, a, tg, callbackTGUpdate(111, 1003, guestData))
+	requireLastContains(t, tg, "111", "Selected SSID(s): <b>GuestNet</b>", "new WiFi password")
+	clearedPrompt, _ := tg.messageByID("111", prompt.MessageID)
+	if got := decodeInlineKeyboard(t, clearedPrompt.ReplyMarkup); len(got.InlineKeyboard) != 0 {
+		t.Fatalf("selection keyboard was not removed after choosing an SSID: %+v", got)
+	}
+
+	// Sending the new password shows the Yes/Cancel confirmation buttons.
+	dispatchTelegramUpdate(t, a, tg, privateTGUpdate(111, 1004, "ButtonPass1"))
+	confirmMsg := requireLastContains(t, tg, "111", "Confirm password change", "Target SSID(s): GuestNet", "11 characters", "Tap a button below to confirm or cancel")
+	if strings.Contains(confirmMsg.Text, "Reply") && strings.Contains(confirmMsg.Text, "yes") {
+		t.Fatalf("confirmation prompt still tells the user to reply yes:\n%s", confirmMsg.Text)
+	}
+	confirmKB := decodeInlineKeyboard(t, confirmMsg.ReplyMarkup)
+	yesData := findCallbackData(t, confirmKB, "Yes")
+	noData := findCallbackData(t, confirmKB, "Cancel")
+	if yesData == "" || noData == "" {
+		t.Fatalf("confirmation keyboard missing Yes/Cancel buttons: %+v", confirmKB)
+	}
+
+	// Press Yes and wait for the job, group notification and private summary.
+	dispatchTelegramUpdate(t, a, tg, callbackTGUpdate(111, 1005, yesData))
+	tg.waitFor(4*time.Second, "group notification from button confirmation", func(msgs []fakeTGSent) bool {
+		for _, m := range msgs {
+			if m.ChatID == testTelegramGroup && strings.Contains(m.Text, "Password: <code>ButtonPass1</code>") {
+				return true
+			}
+		}
+		return false
+	})
+	tg.waitFor(4*time.Second, "private completion summary from button confirmation", func(msgs []fakeTGSent) bool {
+		for _, m := range msgs {
+			if m.ChatID == "111" && strings.Contains(m.Text, "WiFi password change finished") {
+				return true
+			}
+		}
+		return false
+	})
+	foundApplyingDelete := false
+	for _, d := range tg.deleteSnapshot() {
+		if d.ChatID == "111" && strings.Contains(d.Text, "Applying password change") {
+			foundApplyingDelete = true
+		}
+	}
+	if !foundApplyingDelete {
+		t.Fatalf("applying message was not deleted after completion: %+v", tg.deleteSnapshot())
+	}
+	clearedConfirm, _ := tg.messageByID("111", confirmMsg.MessageID)
+	if got := decodeInlineKeyboard(t, clearedConfirm.ReplyMarkup); len(got.InlineKeyboard) != 0 {
+		t.Fatalf("confirmation keyboard was not removed after Yes: %+v", got)
+	}
+	answeredConfirmed := false
+	for _, ans := range tg.answerSnapshot() {
+		if strings.Contains(ans.Text, "Confirmed") {
+			answeredConfirmed = true
+		}
+	}
+	if !answeredConfirmed {
+		t.Fatalf("Yes callback was not answered: %+v", tg.answerSnapshot())
+	}
+
+	a.dev.mu.Lock()
+	var guestKey, hostKey string
+	for _, iface := range a.dev.interfaces {
+		switch iface.ID {
+		case "wlan_guest":
+			guestKey = iface.CurrentKey
+		case "wlan0":
+			hostKey = iface.CurrentKey
+		}
+	}
+	a.dev.mu.Unlock()
+	if guestKey != "ButtonPass1" || hostKey != "old-wifi-key" {
+		t.Fatalf("button-selected change wrong: guest=%q host=%q", guestKey, hostKey)
+	}
+	jobs := a.st.ListJobs(10)
+	if len(jobs) != 1 || jobs[0].Status != "success" || len(jobs[0].TargetSSIDs) != 1 || jobs[0].TargetSSIDs[0] != "GuestNet" {
+		t.Fatalf("unexpected job after button flow: %+v", jobs)
+	}
+}
+
+func TestTelegramInlineButtonsCancelFlow(t *testing.T) {
+	a, tg, _ := newTelegramTestApp(t, true)
+	a.waitTelegramConnected(t, tg)
+
+	// Cancel from the SSID selection keyboard.
+	dispatchTelegramUpdate(t, a, tg, privateTGUpdate(111, 2001, "/change"))
+	requireLastContains(t, tg, "111", "app password")
+	dispatchTelegramUpdate(t, a, tg, privateTGUpdate(111, 2002, "test-app-password"))
+	prompt := requireLastContains(t, tg, "111", "Choose the SSID(s) to change")
+	promptKB := decodeInlineKeyboard(t, prompt.ReplyMarkup)
+	cancelData := findCallbackData(t, promptKB, "Cancel")
+	dispatchTelegramUpdate(t, a, tg, callbackTGUpdate(111, prompt.MessageID, cancelData))
+	cancelledPrompt, ok := tg.messageByID("111", prompt.MessageID)
+	if !ok || !strings.Contains(cancelledPrompt.Text, "Cancelled.") {
+		t.Fatalf("selection Cancel did not update the prompt: %+v", cancelledPrompt)
+	}
+	if got := decodeInlineKeyboard(t, cancelledPrompt.ReplyMarkup); len(got.InlineKeyboard) != 0 {
+		t.Fatalf("selection Cancel did not remove the keyboard: %+v", got)
+	}
+	dispatchTelegramUpdate(t, a, tg, privateTGUpdate(111, 2004, "1"))
+	requireLastContains(t, tg, "111", "Send /change to start changing")
+
+	// Select GuestNet via its button, then Cancel at the confirmation step.
+	dispatchTelegramUpdate(t, a, tg, privateTGUpdate(111, 2101, "/change"))
+	requireLastContains(t, tg, "111", "app password")
+	dispatchTelegramUpdate(t, a, tg, privateTGUpdate(111, 2102, "test-app-password"))
+	prompt = requireLastContains(t, tg, "111", "Choose the SSID(s) to change")
+	promptKB = decodeInlineKeyboard(t, prompt.ReplyMarkup)
+	dispatchTelegramUpdate(t, a, tg, callbackTGUpdate(111, prompt.MessageID, findCallbackData(t, promptKB, "GuestNet")))
+	requireLastContains(t, tg, "111", "Selected SSID(s): <b>GuestNet</b>")
+	dispatchTelegramUpdate(t, a, tg, privateTGUpdate(111, 2104, "CancelPass1"))
+	confirmMsg := requireLastContains(t, tg, "111", "Confirm password change")
+	confirmKB := decodeInlineKeyboard(t, confirmMsg.ReplyMarkup)
+	dispatchTelegramUpdate(t, a, tg, callbackTGUpdate(111, confirmMsg.MessageID, findCallbackData(t, confirmKB, "Cancel")))
+	cancelledConfirm, ok := tg.messageByID("111", confirmMsg.MessageID)
+	if !ok || !strings.Contains(cancelledConfirm.Text, "Cancelled.") {
+		t.Fatalf("confirm Cancel did not update the prompt: %+v", cancelledConfirm)
+	}
+	if got := decodeInlineKeyboard(t, cancelledConfirm.ReplyMarkup); len(got.InlineKeyboard) != 0 {
+		t.Fatalf("confirm Cancel did not remove the keyboard: %+v", got)
+	}
+	dispatchTelegramUpdate(t, a, tg, privateTGUpdate(111, 2106, "yes"))
+	requireLastContains(t, tg, "111", "Send /change to start")
+	if jobs := a.st.ListJobs(10); len(jobs) != 0 {
+		t.Fatalf("cancelled button flow created a job: %+v", jobs)
+	}
+	a.dev.mu.Lock()
+	key := ""
+	for _, iface := range a.dev.interfaces {
+		if iface.ID == "wlan_guest" {
+			key = iface.CurrentKey
+		}
+	}
+	a.dev.mu.Unlock()
+	if key != "old-guest-key" {
+		t.Fatalf("cancelled flow changed GuestNet key to %q", key)
+	}
+}
+
 func TestTelegramNotifiesGroupForWebChangeAndRollback(t *testing.T) {
 	a, tg, devID := newTelegramTestApp(t, true)
 	a.waitTelegramConnected(t, tg)
@@ -665,7 +969,7 @@ func TestTelegramNotifiesGroupForWebChangeAndRollback(t *testing.T) {
 			if m.ChatID != testTelegramGroup {
 				t.Errorf("web-change password leaked outside group (chat %s): %s", m.ChatID, m.Text)
 			}
-			for _, want := range []string{"<code>WebNotifyPass1</code>", "Selected SSIDs: HomeNet", "New password", "Success"} {
+			for _, want := range []string{"<code>WebNotifyPass1</code>", "Selected SSIDs: HomeNet", "Password: <code>WebNotifyPass1</code>", "Success"} {
 				if !strings.Contains(m.Text, want) {
 					t.Errorf("web-change group message missing %q:\n%s", want, m.Text)
 				}
@@ -707,7 +1011,7 @@ func TestTelegramNotifiesGroupForWebChangeAndRollback(t *testing.T) {
 	for _, m := range msgs {
 		if strings.Contains(m.Text, "WiFi password rollback") {
 			rollbackMsgID = m.MessageID
-			if !strings.Contains(m.Text, "Restored password") || !strings.Contains(m.Text, "<code>old-wifi-key</code>") {
+			if !strings.Contains(m.Text, "Password: <code>old-wifi-key</code>") || !strings.Contains(m.Text, "Selected SSIDs: HomeNet") {
 				t.Errorf("rollback notification missing restored password details: %s", m.Text)
 			}
 			if strings.Contains(m.Text, "WebNotifyPass1") {
@@ -909,8 +1213,9 @@ func TestTelegramJobNotificationFormatting(t *testing.T) {
 	}
 	msg := formatJobNotification(job)
 	for _, want := range []string{
-		"Cafe &lt;5G&gt; &amp; More", "AP &lt;1&gt; &amp; &lt;2&gt;",
-		"<code>New&lt;&amp;&gt;Pass1</code>", "New password", "5 GHz",
+		"Status: <b>Success</b>",
+		"Selected SSIDs: Cafe &lt;5G&gt; &amp; More",
+		"Password: <code>New&lt;&amp;&gt;Pass1</code>",
 	} {
 		if !strings.Contains(msg, want) {
 			t.Errorf("formatted notification missing %q:\n%s", want, msg)
@@ -922,28 +1227,51 @@ func TestTelegramJobNotificationFormatting(t *testing.T) {
 	if strings.Contains(msg, "New<&>Pass1") {
 		t.Fatalf("formatted notification did not HTML-escape new key:\n%s", msg)
 	}
+	if strings.Contains(msg, "AP &lt;1&gt;") || strings.Contains(msg, "5 GHz") {
+		t.Fatalf("success notification should not list device/band details:\n%s", msg)
+	}
+	if strings.Contains(msg, "Sent only to this configured group") {
+		t.Fatalf("notification still contains footer:\n%s", msg)
+	}
 
-	// Unverified/failed statuses are labelled, and failed results never
-	// include any password even if changes were recorded.
-	unverified := store.Job{
-		Kind: "rollback", Status: "partial",
+	// Same password on multiple devices/bands is printed once; different
+	// passwords are each printed with the affected device/SSID label.
+	shared := store.Job{
+		Kind: "change", Status: "success",
+		TargetSSIDs: []string{"lagoland"},
 		Devices: []store.DeviceResult{
-			{DeviceName: "AP", Status: "unverified", Changes: []driver.KeyChange{{Band: "2.4 GHz", SSID: "Net", NewKey: "RestorePass1"}}},
-			{DeviceName: "Dead AP", Status: "failed", Message: "offline", Changes: []driver.KeyChange{{Band: "2.4 GHz", SSID: "Net", NewKey: "ShouldNotLeak"}}},
+			{
+				DeviceName: "Archer A6 - Lagoland Hall", Status: "success",
+				Changes: []driver.KeyChange{
+					{Band: "2.4 GHz", SSID: "lagoland", NewKey: "MerryBerry"},
+					{Band: "5 GHz", SSID: "lagoland", NewKey: "MerryBerry"},
+				},
+			},
+			{
+				DeviceName: "Comfast Lagoland Tree Back", Status: "success",
+				Changes: []driver.KeyChange{
+					{Band: "2.4 GHz", SSID: "lagoland", NewKey: "MerryBerry"},
+				},
+			},
 		},
 	}
-	msg = formatJobNotification(unverified)
-	for _, want := range []string{"WiFi password rollback", "Restored password: <code>RestorePass1</code> (unverified)", "Dead AP", "offline"} {
-		if !strings.Contains(msg, want) {
-			t.Errorf("unverified/failed formatting missing %q:\n%s", want, msg)
+	sharedMsg := formatJobNotification(shared)
+	for _, want := range []string{
+		"Status: <b>Success</b>",
+		"Selected SSIDs: lagoland",
+		"Password: <code>MerryBerry</code>",
+	} {
+		if !strings.Contains(sharedMsg, want) {
+			t.Errorf("shared-password notification missing %q:\n%s", want, sharedMsg)
 		}
 	}
-	if strings.Contains(msg, "ShouldNotLeak") {
-		t.Fatalf("failed device password must not be included:\n%s", msg)
+	if got := strings.Count(sharedMsg, "Password:"); got != 1 {
+		t.Errorf("shared password printed %d times, want 1:\n%s", got, sharedMsg)
+	}
+	if strings.Contains(sharedMsg, "Archer A6") {
+		t.Errorf("success notification should not list device details:\n%s", sharedMsg)
 	}
 
-	// Same SSID + same password across 2.4 GHz and 5 GHz prints one merged
-	// row; different passwords stay on separate rows.
 	grouped := store.Job{
 		Kind: "change", Status: "success",
 		Devices: []store.DeviceResult{{
@@ -960,40 +1288,65 @@ func TestTelegramJobNotificationFormatting(t *testing.T) {
 	}
 	groupedMsg := formatJobNotification(grouped)
 	for _, want := range []string{
-		"2.4 GHz + 5 GHz | HomeNet | New password: <code>SharedPass1</code>",
-		"2.4 GHz + 5 GHz | GuestNet | New password: <code>SharedPass1</code>",
-		"2.4 GHz | Split | New password: <code>KeyA1</code>",
-		"5 GHz | Split | New password: <code>KeyB2</code>",
+		"Password: <code>SharedPass1</code> — AP (HomeNet), AP (GuestNet)",
+		"Password: <code>KeyA1</code> — AP (Split)",
+		"Password: <code>KeyB2</code> — AP (Split)",
 	} {
 		if !strings.Contains(groupedMsg, want) {
-			t.Errorf("grouped notification missing %q:\n%s", want, groupedMsg)
+			t.Errorf("multi-password notification missing %q:\n%s", want, groupedMsg)
 		}
 	}
-	rowCount := func(needle string) int {
-		n := 0
-		for _, line := range strings.Split(groupedMsg, "\n") {
-			if strings.Contains(line, needle) {
-				n++
-			}
+	if got := strings.Count(groupedMsg, "Password:"); got != 3 {
+		t.Errorf("expected 3 distinct password rows, got %d:\n%s", got, groupedMsg)
+	}
+
+	// Unverified/failed results include the reason, and failed results never
+	// include any password even if changes were recorded.
+	unverified := store.Job{
+		Kind: "rollback", Status: "partial",
+		Devices: []store.DeviceResult{
+			{DeviceName: "AP", Status: "unverified", Message: "Device is reachable, but read-back verification failed: saved password does not match", Changes: []driver.KeyChange{{Band: "2.4 GHz", SSID: "Net", NewKey: "RestorePass1"}}},
+			{DeviceName: "Dead AP", Status: "failed", Message: "offline", Changes: []driver.KeyChange{{Band: "2.4 GHz", SSID: "Net", NewKey: "ShouldNotLeak"}}},
+		},
+	}
+	msg = formatJobNotification(unverified)
+	for _, want := range []string{
+		"WiFi password rollback",
+		"Status: <b>Partial</b>",
+		"Selected SSIDs: Net",
+		"Password: <code>RestorePass1</code>",
+		"Dead AP", "Failed: offline",
+		"AP", "Unverified: Device is reachable, but read-back verification failed: saved password does not match",
+	} {
+		if !strings.Contains(msg, want) {
+			t.Errorf("unverified/failed formatting missing %q:\n%s", want, msg)
 		}
-		return n
 	}
-	if got := rowCount("| HomeNet |"); got != 1 {
-		t.Errorf("HomeNet printed in %d rows, want 1:\n%s", got, groupedMsg)
+	if strings.Contains(msg, "ShouldNotLeak") {
+		t.Fatalf("failed device password must not be included:\n%s", msg)
 	}
-	if got := rowCount("| GuestNet |"); got != 1 {
-		t.Errorf("GuestNet printed in %d rows, want 1:\n%s", got, groupedMsg)
+
+	// A fully failed job has no Password line, only the failure reasons.
+	failed := store.Job{
+		Kind: "change", Status: "failed", TargetSSIDs: []string{"GuestNet"},
+		Devices: []store.DeviceResult{{DeviceName: "Dead AP", Status: "failed", Message: "offline"}},
 	}
-	if got := rowCount("| Split |"); got != 2 {
-		t.Errorf("Split with different passwords printed in %d rows, want 2:\n%s", got, groupedMsg)
+	failedMsg := formatJobNotification(failed)
+	for _, want := range []string{"Status: <b>Failed</b>", "Selected SSIDs: GuestNet", "Dead AP", "Failed: offline"} {
+		if !strings.Contains(failedMsg, want) {
+			t.Errorf("failed notification missing %q:\n%s", want, failedMsg)
+		}
+	}
+	if strings.Contains(failedMsg, "Password:") {
+		t.Fatalf("all-failed notification should not include a password:\n%s", failedMsg)
 	}
 
 	// Very large jobs are truncated below Telegram's 4096-character limit.
 	big := store.Job{Kind: "change", Status: "success"}
 	for i := 0; i < 200; i++ {
 		big.Devices = append(big.Devices, store.DeviceResult{
-			DeviceName: "Device", Status: "success",
-			Changes: []driver.KeyChange{{Band: "2.4 GHz", SSID: "SomeNetworkName", NewKey: "GeneratedPassword1234"}},
+			DeviceName: fmt.Sprintf("Device-%03d", i), Status: "success",
+			Changes: []driver.KeyChange{{Band: "2.4 GHz", SSID: "SomeNetworkName", NewKey: fmt.Sprintf("GeneratedPassword%04d", i)}},
 		})
 	}
 	bigMsg := formatJobNotification(big)

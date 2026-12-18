@@ -66,9 +66,30 @@ type tgMessage struct {
 	Text      string  `json:"text"`
 }
 
+type tgCallbackQuery struct {
+	ID      string     `json:"id"`
+	From    *tgUser    `json:"from"`
+	Message *tgMessage `json:"message"`
+	Data    string     `json:"data"`
+}
+
 type tgUpdate struct {
-	UpdateID int64      `json:"update_id"`
-	Message  *tgMessage `json:"message"`
+	UpdateID      int64            `json:"update_id"`
+	Message       *tgMessage       `json:"message"`
+	CallbackQuery *tgCallbackQuery `json:"callback_query"`
+}
+
+type tgInlineKeyboardButton struct {
+	Text         string `json:"text"`
+	CallbackData string `json:"callback_data,omitempty"`
+}
+
+type tgInlineKeyboardMarkup struct {
+	InlineKeyboard [][]tgInlineKeyboardButton `json:"inline_keyboard"`
+}
+
+func emptyInlineKeyboard() tgInlineKeyboardMarkup {
+	return tgInlineKeyboardMarkup{InlineKeyboard: [][]tgInlineKeyboardButton{}}
 }
 
 func newTGClient(base, token string, hc *http.Client) *tgClient {
@@ -130,7 +151,7 @@ func (c *tgClient) getUpdates(ctx context.Context, offset int64, timeoutSec int)
 	params := map[string]any{
 		"offset":          offset,
 		"timeout":         timeoutSec,
-		"allowed_updates": []string{"message"},
+		"allowed_updates": []string{"message", "callback_query"},
 	}
 	var updates []tgUpdate
 	if err := c.call(ctx, "getUpdates", params, &updates); err != nil {
@@ -140,11 +161,18 @@ func (c *tgClient) getUpdates(ctx context.Context, offset int64, timeoutSec int)
 }
 
 func (c *tgClient) sendMessage(ctx context.Context, chatID any, htmlText string) (int64, error) {
+	return c.sendMessageWithMarkup(ctx, chatID, htmlText, nil)
+}
+
+func (c *tgClient) sendMessageWithMarkup(ctx context.Context, chatID any, htmlText string, markup any) (int64, error) {
 	params := map[string]any{
 		"chat_id":                  chatID,
 		"text":                     htmlText,
 		"parse_mode":               "HTML",
 		"disable_web_page_preview": true,
+	}
+	if markup != nil {
+		params["reply_markup"] = markup
 	}
 	var res struct {
 		MessageID int64 `json:"message_id"`
@@ -153,6 +181,34 @@ func (c *tgClient) sendMessage(ctx context.Context, chatID any, htmlText string)
 		return 0, err
 	}
 	return res.MessageID, nil
+}
+
+func (c *tgClient) editMessageText(ctx context.Context, chatID any, messageID int64, htmlText string, markup any) error {
+	params := map[string]any{
+		"chat_id":                  chatID,
+		"message_id":               messageID,
+		"text":                     htmlText,
+		"parse_mode":               "HTML",
+		"disable_web_page_preview": true,
+	}
+	if markup != nil {
+		params["reply_markup"] = markup
+	}
+	return c.call(ctx, "editMessageText", params, nil)
+}
+
+func (c *tgClient) editMessageReplyMarkup(ctx context.Context, chatID any, messageID int64, markup any) error {
+	return c.call(ctx, "editMessageReplyMarkup", map[string]any{
+		"chat_id": chatID, "message_id": messageID, "reply_markup": markup,
+	}, nil)
+}
+
+func (c *tgClient) answerCallbackQuery(ctx context.Context, callbackID, text string) error {
+	params := map[string]any{"callback_query_id": callbackID}
+	if text != "" {
+		params["text"] = text
+	}
+	return c.call(ctx, "answerCallbackQuery", params, nil)
 }
 
 func (c *tgClient) deleteMessage(ctx context.Context, chatID any, messageID int64) error {
@@ -476,75 +532,103 @@ func statusText(status string) string {
 func formatJobNotification(job store.Job) string {
 	var lines []string
 	kind := "WiFi password change"
-	keyLabel := "New password"
 	if job.Kind == "rollback" {
 		kind = "WiFi password rollback"
-		keyLabel = "Restored password"
 	}
 	lines = append(lines, "<b>"+kind+" completed</b>")
 	lines = append(lines, "Status: <b>"+html.EscapeString(statusText(job.Status))+"</b>")
-	if job.Kind == "change" && len(job.TargetSSIDs) > 0 {
-		escaped := make([]string, len(job.TargetSSIDs))
-		for i, s := range job.TargetSSIDs {
+
+	// Selected SSIDs: use the recorded target list, or derive it from the
+	// changed interfaces for older jobs (for example rollbacks).
+	ssids := append([]string(nil), job.TargetSSIDs...)
+	if len(ssids) == 0 {
+		seenSSID := make(map[string]bool)
+		for _, res := range job.Devices {
+			for _, c := range res.Changes {
+				if c.SSID != "" && !seenSSID[c.SSID] {
+					seenSSID[c.SSID] = true
+					ssids = append(ssids, c.SSID)
+				}
+			}
+		}
+	}
+	if len(ssids) > 0 {
+		escaped := make([]string, len(ssids))
+		for i, s := range ssids {
 			escaped[i] = html.EscapeString(s)
 		}
 		lines = append(lines, "Selected SSIDs: "+strings.Join(escaped, ", "))
 	}
+
+	// Print each distinct new/restored password once. When every successful
+	// (or unverified) change uses the same password, this is a single
+	// "Password:" line; otherwise each password is labelled with the devices
+	// and SSIDs it applies to.
+	type passwordRow struct {
+		Key    string
+		Labels []string
+	}
+	var passwords []passwordRow
+	passwordIndex := make(map[string]int)
+	var errorLines []string
 	for _, res := range job.Devices {
-		line := "• <b>" + html.EscapeString(res.DeviceName) + "</b> — " + html.EscapeString(statusText(res.Status))
-		lines = append(lines, line)
-		if res.Status != "success" && res.Status != "unverified" && res.Message != "" {
-			lines = append(lines, "  "+html.EscapeString(res.Message))
+		deviceName := strings.TrimSpace(res.DeviceName)
+		if deviceName == "" {
+			deviceName = res.BaseURL
 		}
-		if res.Status == "success" || res.Status == "unverified" {
-			// Merge bands that share the same SSID and password (for example
-			// Smart Connect host 2.4 GHz + 5 GHz) into one row so the password
-			// is printed once. Changes with different passwords stay separate.
-			type groupedChangeRow struct {
-				SSID  string
-				Key   string
-				Bands []string
+		if res.Status != "success" {
+			detail := "• <b>" + html.EscapeString(deviceName) + "</b> — " + html.EscapeString(statusText(res.Status))
+			if res.Message != "" {
+				detail += ": " + html.EscapeString(res.Message)
 			}
-			var rows []groupedChangeRow
-			rowIndex := make(map[string]int)
-			for _, c := range res.Changes {
-				if c.NewKey == "" {
-					continue
-				}
-				groupKey := c.SSID + "\x00" + c.NewKey
-				idx, ok := rowIndex[groupKey]
-				if !ok {
-					idx = len(rows)
-					rowIndex[groupKey] = idx
-					rows = append(rows, groupedChangeRow{SSID: c.SSID, Key: c.NewKey})
-				}
-				if c.Band != "" {
-					seenBand := false
-					for _, b := range rows[idx].Bands {
-						if b == c.Band {
-							seenBand = true
-							break
-						}
-					}
-					if !seenBand {
-						rows[idx].Bands = append(rows[idx].Bands, c.Band)
-					}
+			errorLines = append(errorLines, detail)
+		}
+		if res.Status != "success" && res.Status != "unverified" {
+			continue
+		}
+		for _, c := range res.Changes {
+			if c.NewKey == "" {
+				continue
+			}
+			idx, ok := passwordIndex[c.NewKey]
+			if !ok {
+				idx = len(passwords)
+				passwordIndex[c.NewKey] = idx
+				passwords = append(passwords, passwordRow{Key: c.NewKey})
+			}
+			label := deviceName
+			if c.SSID != "" {
+				label += " (" + c.SSID + ")"
+			}
+			seenLabel := false
+			for _, existing := range passwords[idx].Labels {
+				if existing == label {
+					seenLabel = true
+					break
 				}
 			}
-			for _, row := range rows {
-				detail := "  "
-				if len(row.Bands) > 0 {
-					detail += html.EscapeString(strings.Join(row.Bands, " + ")) + " | "
-				}
-				detail += html.EscapeString(row.SSID) + " | " + keyLabel + ": <code>" + html.EscapeString(row.Key) + "</code>"
-				if res.Status == "unverified" {
-					detail += " (unverified)"
-				}
-				lines = append(lines, detail)
+			if !seenLabel {
+				passwords[idx].Labels = append(passwords[idx].Labels, label)
 			}
 		}
 	}
-	lines = append(lines, "<i>Sent only to this configured group.</i>")
+	if len(passwords) == 1 {
+		lines = append(lines, "Password: <code>"+html.EscapeString(passwords[0].Key)+"</code>")
+	} else {
+		for _, row := range passwords {
+			detail := "Password: <code>" + html.EscapeString(row.Key) + "</code>"
+			if len(row.Labels) > 0 {
+				escaped := make([]string, len(row.Labels))
+				for i, label := range row.Labels {
+					escaped[i] = html.EscapeString(label)
+				}
+				detail += " — " + strings.Join(escaped, ", ")
+			}
+			lines = append(lines, detail)
+		}
+	}
+	lines = append(lines, errorLines...)
+
 	// Respect Telegram's message length limit by adding whole lines only.
 	var out strings.Builder
 	for _, line := range lines {
@@ -567,6 +651,11 @@ const (
 	flowAwaitTargets     = "targets"
 	flowAwaitNewPassword = "new_password"
 	flowAwaitConfirm     = "confirm"
+
+	tgCallbackSSIDPrefix = "ssid:"
+	tgCallbackSSIDCancel = "ssid:cancel"
+	tgCallbackConfirmYes = "confirm:yes"
+	tgCallbackConfirmNo  = "confirm:no"
 )
 
 type telegramSSIDOption struct {
@@ -576,15 +665,17 @@ type telegramSSIDOption struct {
 }
 
 type telegramFlow struct {
-	UserID      int64
-	ChatID      int64
-	Stage       string
-	Expires     time.Time
-	AuthUntil   time.Time
-	Available   []telegramSSIDOption
-	Targets     []string
-	DeviceIDs   []string
-	NewPassword string
+	UserID           int64
+	ChatID           int64
+	Stage            string
+	Expires          time.Time
+	AuthUntil        time.Time
+	Available        []telegramSSIDOption
+	Targets          []string
+	DeviceIDs        []string
+	NewPassword      string
+	PromptMessageID  int64
+	ConfirmMessageID int64
 }
 
 func telegramHelpText() string {
@@ -593,8 +684,8 @@ func telegramHelpText() string {
 		"1. Send /change\n" +
 		"2. Send your app password when asked\n" +
 		"3. The bot refreshes all saved devices and lists their current SSIDs\n" +
-		"4. Choose the SSID number(s) you want to update\n" +
-		"5. Send the new WiFi password and confirm\n\n" +
+		"4. Tap the SSID button to choose it\n" +
+		"5. Send the new WiFi password, then tap Yes to confirm\n\n" +
 		"Commands:\n" +
 		"/change — start a password change (asks for your app password)\n" +
 		"/cancel — abort the current flow\n" +
@@ -618,10 +709,49 @@ func telegramUserAllowed(cfg store.TelegramSettings, userID int64) bool {
 }
 
 func (t *telegramService) reply(client *tgClient, chatID int64, text string) {
+	t.replyWithKeyboard(client, chatID, text, nil)
+}
+
+func (t *telegramService) replyWithKeyboard(client *tgClient, chatID int64, text string, markup any) int64 {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	if _, err := client.sendMessage(ctx, chatID, text); err != nil {
+	id, err := client.sendMessageWithMarkup(ctx, chatID, text, markup)
+	if err != nil {
 		log.Printf("telegram reply failed: %s", sanitizeTelegramError(err, client.token))
+		return 0
+	}
+	return id
+}
+
+func (t *telegramService) editMessage(client *tgClient, chatID, messageID int64, text string, markup any) error {
+	if messageID <= 0 {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := client.editMessageText(ctx, chatID, messageID, text, markup); err != nil {
+		log.Printf("telegram message edit failed: %s", sanitizeTelegramError(err, client.token))
+		return err
+	}
+	return nil
+}
+
+func (t *telegramService) clearKeyboard(client *tgClient, chatID, messageID int64) {
+	if messageID <= 0 {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := client.editMessageReplyMarkup(ctx, chatID, messageID, emptyInlineKeyboard()); err != nil {
+		log.Printf("telegram keyboard removal failed: %s", sanitizeTelegramError(err, client.token))
+	}
+}
+
+func (t *telegramService) answerCallback(client *tgClient, callbackID, text string) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := client.answerCallbackQuery(ctx, callbackID, text); err != nil {
+		log.Printf("telegram callback answer failed: %s", sanitizeTelegramError(err, client.token))
 	}
 }
 
@@ -639,6 +769,10 @@ func parseBotCommand(text string) (command, mention string) {
 }
 
 func (t *telegramService) handleUpdate(client *tgClient, cfg store.TelegramSettings, up tgUpdate) {
+	if up.CallbackQuery != nil {
+		t.handleCallbackQuery(client, cfg, up.CallbackQuery)
+		return
+	}
 	if up.Message == nil || up.Message.From == nil || up.Message.From.IsBot {
 		return
 	}
@@ -746,11 +880,16 @@ func (t *telegramService) beginChangeFlow(client *tgClient, chatID, userID int64
 func (t *telegramService) cancelFlow(client *tgClient, chatID, userID int64) {
 	t.mu.Lock()
 	f, ok := t.flows[chatID]
-	if ok && f.UserID == userID {
+	matched := ok && f.UserID == userID
+	var promptID, confirmID int64
+	if matched {
+		promptID, confirmID = f.PromptMessageID, f.ConfirmMessageID
 		delete(t.flows, chatID)
 	}
 	t.mu.Unlock()
-	if ok {
+	if matched {
+		t.clearKeyboard(client, chatID, promptID)
+		t.clearKeyboard(client, chatID, confirmID)
 		t.reply(client, chatID, "Cancelled.")
 	} else {
 		t.reply(client, chatID, "Nothing to cancel.")
@@ -876,12 +1015,19 @@ func (t *telegramService) handleFlowMessage(client *tgClient, cfg store.Telegram
 		if failed > 0 {
 			header = fmt.Sprintf("⚠️ %d saved device(s) could not be refreshed and were skipped.\n\n", failed) + header
 		}
-		t.reply(client, chatID, header+formatTargetPrompt(choices))
+		promptID := t.replyWithKeyboard(client, chatID, header+formatTargetPrompt(choices), targetSelectionKeyboard(choices))
+		if promptID > 0 {
+			t.mu.Lock()
+			if f := t.flows[chatID]; f != nil && f.UserID == userID && f.Stage == flowAwaitTargets {
+				f.PromptMessageID = promptID
+			}
+			t.mu.Unlock()
+		}
 
 	case flowAwaitTargets:
 		t.mu.Lock()
 		flow = t.flows[chatID]
-		if flow == nil || flow.Stage != flowAwaitTargets {
+		if flow == nil || flow.UserID != userID || flow.Stage != flowAwaitTargets {
 			t.mu.Unlock()
 			return
 		}
@@ -896,53 +1042,15 @@ func (t *telegramService) handleFlowMessage(client *tgClient, cfg store.Telegram
 
 		indices, err := parseTargetSelection(text, len(available))
 		if err != nil {
-			t.reply(client, chatID, fmt.Sprintf("Invalid selection. Reply with number(s) from 1 to %d separated by commas, or send \"all\".", len(available)))
+			t.reply(client, chatID, "Invalid selection. Tap an SSID button or send /cancel.")
 			return
 		}
-		selectedSet := make(map[string]bool)
-		var targets []string
-		for _, idx := range indices {
-			name := available[idx].Name
-			if !selectedSet[name] {
-				selectedSet[name] = true
-				targets = append(targets, name)
-			}
-		}
-		deviceIDs, deviceNames := t.srv.telegramDevicesForSSIDs(selectedSet)
-		if len(deviceIDs) == 0 {
-			t.mu.Lock()
-			if f := t.flows[chatID]; f != nil && f.Stage == flowAwaitTargets {
-				delete(t.flows, chatID)
-			}
-			t.mu.Unlock()
-			t.reply(client, chatID, "No managed devices currently expose the selected SSIDs. Refresh your devices in the web app and send /change again.")
-			return
-		}
-		t.mu.Lock()
-		if f := t.flows[chatID]; f != nil && f.Stage == flowAwaitTargets {
-			f.Stage = flowAwaitNewPassword
-			f.Targets = targets
-			f.DeviceIDs = deviceIDs
-			f.Expires = f.AuthUntil
-		}
-		t.mu.Unlock()
-
-		var targetLabels []string
-		for _, tgt := range targets {
-			targetLabels = append(targetLabels, html.EscapeString(tgt))
-		}
-		var devLabels []string
-		for _, n := range deviceNames {
-			devLabels = append(devLabels, html.EscapeString(n))
-		}
-		t.reply(client, chatID, fmt.Sprintf(
-			"Selected SSID(s): <b>%s</b>\nDevice(s): %s\n\nNow send the new WiFi password (8–63 printable ASCII characters).\nSend /cancel to abort.",
-			strings.Join(targetLabels, ", "), strings.Join(devLabels, ", ")))
+		t.applyTargetSelection(client, chatID, userID, indices)
 
 	case flowAwaitNewPassword:
 		t.mu.Lock()
 		flow = t.flows[chatID]
-		if flow == nil || flow.Stage != flowAwaitNewPassword {
+		if flow == nil || flow.UserID != userID || flow.Stage != flowAwaitNewPassword {
 			t.mu.Unlock()
 			return
 		}
@@ -967,53 +1075,301 @@ func (t *telegramService) handleFlowMessage(client *tgClient, cfg store.Telegram
 		for _, tgt := range targets {
 			targetLabels = append(targetLabels, html.EscapeString(tgt))
 		}
-		t.reply(client, chatID, fmt.Sprintf(
-			"<b>Confirm password change?</b>\nTarget SSID(s): %s\nNew password: %d characters (hidden)\n\nReply <b>yes</b> to apply or send /cancel to abort.",
-			strings.Join(targetLabels, ", "), newLen))
+		confirmID := t.replyWithKeyboard(client, chatID, fmt.Sprintf(
+			"<b>Confirm password change?</b>\nTarget SSID(s): %s\nNew password: %d characters (hidden)\n\nTap a button below to confirm or cancel.",
+			strings.Join(targetLabels, ", "), newLen), confirmKeyboard())
+		if confirmID > 0 {
+			t.mu.Lock()
+			if f := t.flows[chatID]; f != nil && f.UserID == userID && f.Stage == flowAwaitConfirm {
+				f.ConfirmMessageID = confirmID
+			}
+			t.mu.Unlock()
+		}
 
 	case flowAwaitConfirm:
 		lower := strings.ToLower(text)
 		if lower == "no" || lower == "n" {
 			t.mu.Lock()
-			delete(t.flows, chatID)
+			flow = t.flows[chatID]
+			confirmID := int64(0)
+			if flow != nil && flow.UserID == userID && flow.Stage == flowAwaitConfirm {
+				confirmID = flow.ConfirmMessageID
+				delete(t.flows, chatID)
+			}
 			t.mu.Unlock()
+			t.clearKeyboard(client, chatID, confirmID)
 			t.reply(client, chatID, "Cancelled.")
 			return
 		}
 		if lower != "yes" && lower != "y" && lower != "confirm" {
-			t.reply(client, chatID, "Reply \"yes\" to apply or send /cancel to abort.")
+			t.reply(client, chatID, "Tap the Yes or Cancel button below, or send /cancel to abort.")
 			return
 		}
-		// Limit concurrent Telegram-triggered jobs to one.
-		select {
-		case t.jobSem <- struct{}{}:
-		default:
-			t.reply(client, chatID, "Another password change is already running. Wait a moment and reply \"yes\" again, or send /cancel.")
-			return
-		}
-		t.mu.Lock()
-		flow = t.flows[chatID]
-		if flow == nil || flow.Stage != flowAwaitConfirm || now.After(flow.AuthUntil) {
-			delete(t.flows, chatID)
-			t.mu.Unlock()
-			<-t.jobSem
-			t.reply(client, chatID, "Authorization expired. Send /change to start again.")
-			return
-		}
-		req := changeParams{
-			DeviceIDs: append([]string(nil), flow.DeviceIDs...),
-			Mode:      "custom",
-			Password:  flow.NewPassword,
-			SSIDs:     append([]string(nil), flow.Targets...),
-		}
+		t.confirmChange(client, chatID, userID)
+	}
+}
+
+func (t *telegramService) applyTargetSelection(client *tgClient, chatID, userID int64, indices []int) {
+	now := time.Now()
+	t.mu.Lock()
+	flow := t.flows[chatID]
+	if flow == nil || flow.UserID != userID || flow.Stage != flowAwaitTargets {
+		t.mu.Unlock()
+		return
+	}
+	if now.After(flow.AuthUntil) {
 		delete(t.flows, chatID)
 		t.mu.Unlock()
-		t.reply(client, chatID, "Applying password change… I will reply when it finishes.")
-		go func() {
-			defer func() { <-t.jobSem }()
-			t.applyTelegramChange(client, chatID, req)
-		}()
+		t.reply(client, chatID, "Authorization expired. Send /change to start again.")
+		return
 	}
+	available := append([]telegramSSIDOption(nil), flow.Available...)
+	t.mu.Unlock()
+
+	selectedSet := make(map[string]bool)
+	var targets []string
+	for _, idx := range indices {
+		if idx < 0 || idx >= len(available) {
+			t.reply(client, chatID, "Invalid selection. Tap an SSID button or send /cancel.")
+			return
+		}
+		name := available[idx].Name
+		if !selectedSet[name] {
+			selectedSet[name] = true
+			targets = append(targets, name)
+		}
+	}
+	if len(targets) == 0 {
+		t.reply(client, chatID, "Invalid selection. Tap an SSID button or send /cancel.")
+		return
+	}
+	deviceIDs, deviceNames := t.srv.telegramDevicesForSSIDs(selectedSet)
+	if len(deviceIDs) == 0 {
+		t.mu.Lock()
+		if f := t.flows[chatID]; f != nil && f.UserID == userID && f.Stage == flowAwaitTargets {
+			delete(t.flows, chatID)
+		}
+		t.mu.Unlock()
+		t.reply(client, chatID, "No managed devices currently expose the selected SSIDs. Refresh your devices in the web app and send /change again.")
+		return
+	}
+	t.mu.Lock()
+	promptID := int64(0)
+	updated := false
+	if f := t.flows[chatID]; f != nil && f.UserID == userID && f.Stage == flowAwaitTargets {
+		promptID = f.PromptMessageID
+		f.Stage = flowAwaitNewPassword
+		f.Targets = targets
+		f.DeviceIDs = deviceIDs
+		f.Expires = f.AuthUntil
+		updated = true
+	}
+	t.mu.Unlock()
+	if !updated {
+		return
+	}
+	t.clearKeyboard(client, chatID, promptID)
+
+	var targetLabels []string
+	for _, tgt := range targets {
+		targetLabels = append(targetLabels, html.EscapeString(tgt))
+	}
+	var devLabels []string
+	for _, n := range deviceNames {
+		devLabels = append(devLabels, html.EscapeString(n))
+	}
+	t.reply(client, chatID, fmt.Sprintf(
+		"Selected SSID(s): <b>%s</b>\nDevice(s): %s\n\nNow send the new WiFi password (8–63 printable ASCII characters). Send /cancel to abort.",
+		strings.Join(targetLabels, ", "), strings.Join(devLabels, ", ")))
+}
+
+func (t *telegramService) confirmChange(client *tgClient, chatID, userID int64) {
+	now := time.Now()
+	// Limit concurrent Telegram-triggered jobs to one.
+	select {
+	case t.jobSem <- struct{}{}:
+	default:
+		t.reply(client, chatID, "Another password change is already running. Wait a moment and reply \"yes\" again, or send /cancel.")
+		return
+	}
+	t.mu.Lock()
+	flow := t.flows[chatID]
+	if flow == nil || flow.UserID != userID || flow.Stage != flowAwaitConfirm || now.After(flow.AuthUntil) {
+		if flow != nil && flow.UserID == userID {
+			delete(t.flows, chatID)
+		}
+		t.mu.Unlock()
+		<-t.jobSem
+		t.reply(client, chatID, "Authorization expired. Send /change to start again.")
+		return
+	}
+	confirmID := flow.ConfirmMessageID
+	req := changeParams{
+		DeviceIDs: append([]string(nil), flow.DeviceIDs...),
+		Mode:      "custom",
+		Password:  flow.NewPassword,
+		SSIDs:     append([]string(nil), flow.Targets...),
+	}
+	delete(t.flows, chatID)
+	t.mu.Unlock()
+	t.clearKeyboard(client, chatID, confirmID)
+	applyingID := t.replyWithKeyboard(client, chatID, "Applying password change… I will reply when it finishes.", nil)
+	go func() {
+		defer func() { <-t.jobSem }()
+		t.applyTelegramChange(client, chatID, req, applyingID)
+	}()
+}
+
+func (t *telegramService) handleCallbackQuery(client *tgClient, cfg store.TelegramSettings, cq *tgCallbackQuery) {
+	if cq == nil || cq.From == nil || cq.From.IsBot || cq.Message == nil {
+		return
+	}
+	chatID := cq.Message.Chat.ID
+	userID := cq.From.ID
+	isPrivate := cq.Message.Chat.Type == "private" ||
+		(cq.Message.Chat.Type == "" && chatID == userID)
+	if !isPrivate {
+		t.answerCallback(client, cq.ID, "Please use /change in a private chat with me.")
+		return
+	}
+	if !telegramUserAllowed(cfg, userID) {
+		t.answerCallback(client, cq.ID, "You are not authorized to use this bot.")
+		return
+	}
+	data := strings.TrimSpace(cq.Data)
+	switch {
+	case strings.HasPrefix(data, tgCallbackSSIDPrefix):
+		t.handleSSIDCallback(client, cfg, cq, chatID, userID, strings.TrimPrefix(data, tgCallbackSSIDPrefix))
+	case strings.HasPrefix(data, "confirm:"):
+		t.handleConfirmCallback(client, cfg, cq, chatID, userID, strings.TrimPrefix(data, "confirm:"))
+	default:
+		t.answerCallback(client, cq.ID, "Unknown action.")
+	}
+}
+
+func (t *telegramService) handleSSIDCallback(client *tgClient, _ store.TelegramSettings, cq *tgCallbackQuery, chatID, userID int64, action string) {
+	now := time.Now()
+	t.mu.Lock()
+	flow := t.flows[chatID]
+	if flow == nil || flow.UserID != userID || now.After(flow.Expires) {
+		if flow != nil && flow.UserID == userID && now.After(flow.Expires) {
+			delete(t.flows, chatID)
+		}
+		t.mu.Unlock()
+		t.answerCallback(client, cq.ID, "Session expired. Send /change to start again.")
+		return
+	}
+	if flow.Stage != flowAwaitTargets {
+		t.mu.Unlock()
+		t.answerCallback(client, cq.ID, "This SSID selection is no longer active.")
+		return
+	}
+	if now.After(flow.AuthUntil) {
+		delete(t.flows, chatID)
+		t.mu.Unlock()
+		t.answerCallback(client, cq.ID, "Authorization expired. Send /change to start again.")
+		return
+	}
+
+	if action == "cancel" {
+		delete(t.flows, chatID)
+		t.mu.Unlock()
+		t.answerCallback(client, cq.ID, "Cancelled.")
+		if err := t.editMessage(client, chatID, cq.Message.MessageID, "Cancelled.", emptyInlineKeyboard()); err != nil {
+			t.reply(client, chatID, "Cancelled.")
+		}
+		return
+	}
+	idx, err := strconv.Atoi(action)
+	if err != nil || idx < 0 || idx >= len(flow.Available) {
+		t.mu.Unlock()
+		t.answerCallback(client, cq.ID, "Invalid SSID selection.")
+		return
+	}
+	t.mu.Unlock()
+	t.answerCallback(client, cq.ID, "")
+	t.applyTargetSelection(client, chatID, userID, []int{idx})
+}
+
+func (t *telegramService) handleConfirmCallback(client *tgClient, _ store.TelegramSettings, cq *tgCallbackQuery, chatID, userID int64, action string) {
+	now := time.Now()
+	t.mu.Lock()
+	flow := t.flows[chatID]
+	if flow == nil || flow.UserID != userID || now.After(flow.Expires) {
+		if flow != nil && flow.UserID == userID && now.After(flow.Expires) {
+			delete(t.flows, chatID)
+		}
+		t.mu.Unlock()
+		t.answerCallback(client, cq.ID, "Session expired. Send /change to start again.")
+		return
+	}
+	if flow.Stage != flowAwaitConfirm {
+		t.mu.Unlock()
+		t.answerCallback(client, cq.ID, "This confirmation is no longer active.")
+		return
+	}
+	if now.After(flow.AuthUntil) {
+		delete(t.flows, chatID)
+		t.mu.Unlock()
+		t.answerCallback(client, cq.ID, "Authorization expired. Send /change to start again.")
+		return
+	}
+	t.mu.Unlock()
+
+	switch action {
+	case "no":
+		t.mu.Lock()
+		flow = t.flows[chatID]
+		deleted := false
+		if flow != nil && flow.UserID == userID && flow.Stage == flowAwaitConfirm {
+			delete(t.flows, chatID)
+			deleted = true
+		}
+		t.mu.Unlock()
+		if !deleted {
+			t.answerCallback(client, cq.ID, "This confirmation is no longer active.")
+			return
+		}
+		t.answerCallback(client, cq.ID, "Cancelled.")
+		if err := t.editMessage(client, chatID, cq.Message.MessageID, "Cancelled.", emptyInlineKeyboard()); err != nil {
+			t.reply(client, chatID, "Cancelled.")
+		}
+	case "yes":
+		t.answerCallback(client, cq.ID, "Confirmed")
+		t.confirmChange(client, chatID, userID)
+	default:
+		t.answerCallback(client, cq.ID, "Unknown action.")
+	}
+}
+
+func targetSelectionKeyboard(choices []telegramSSIDOption) tgInlineKeyboardMarkup {
+	rows := make([][]tgInlineKeyboardButton, 0, len(choices)+1)
+	for i, c := range choices {
+		rows = append(rows, []tgInlineKeyboardButton{{
+			Text:         truncateButtonLabel(fmt.Sprintf("%d. %s", i+1, c.Name)),
+			CallbackData: tgCallbackSSIDPrefix + strconv.Itoa(i),
+		}})
+	}
+	rows = append(rows, []tgInlineKeyboardButton{
+		{Text: "Cancel", CallbackData: tgCallbackSSIDCancel},
+	})
+	return tgInlineKeyboardMarkup{InlineKeyboard: rows}
+}
+
+func confirmKeyboard() tgInlineKeyboardMarkup {
+	return tgInlineKeyboardMarkup{InlineKeyboard: [][]tgInlineKeyboardButton{{
+		{Text: "✅ Yes", CallbackData: tgCallbackConfirmYes},
+		{Text: "❌ Cancel", CallbackData: tgCallbackConfirmNo},
+	}}}
+}
+
+func truncateButtonLabel(label string) string {
+	const maxRunes = 60
+	runes := []rune(label)
+	if len(runes) <= maxRunes {
+		return label
+	}
+	return string(runes[:maxRunes-1]) + "…"
 }
 
 func parseTargetSelection(text string, n int) ([]int, error) {
@@ -1054,7 +1410,7 @@ func formatTargetPrompt(choices []telegramSSIDOption) string {
 		}
 		fmt.Fprintf(&b, "%d. <b>%s</b> — %s\n", i+1, html.EscapeString(c.Name), html.EscapeString(meta))
 	}
-	b.WriteString("\nReply with number(s) separated by commas (for example 1,3) or send <b>all</b>.\nSend /cancel to abort.")
+	b.WriteString("\nTap the SSID button below to choose it.\nSend /cancel to abort.")
 	return b.String()
 }
 
@@ -1134,8 +1490,20 @@ func (s *Server) telegramDevicesForSSIDs(selected map[string]bool) (ids []string
 	return ids, names
 }
 
-func (t *telegramService) applyTelegramChange(client *tgClient, chatID int64, req changeParams) {
+func (t *telegramService) deleteTelegramMessage(client *tgClient, chatID, messageID int64) {
+	if messageID <= 0 {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := client.deleteMessage(ctx, chatID, messageID); err != nil {
+		log.Printf("telegram message delete failed: %s", sanitizeTelegramError(err, client.token))
+	}
+}
+
+func (t *telegramService) applyTelegramChange(client *tgClient, chatID int64, req changeParams, applyingMessageID int64) {
 	job, apiErr := t.srv.executeChange(req)
+	t.deleteTelegramMessage(client, chatID, applyingMessageID)
 	if apiErr != nil {
 		t.reply(client, chatID, "Password change failed: "+html.EscapeString(apiErr.Msg))
 		return

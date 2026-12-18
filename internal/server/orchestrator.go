@@ -191,11 +191,90 @@ func (s *Server) runDeviceChange(ctx context.Context, dev store.Device, rollback
 	// read-backs separated by a settling period so a brief mid-restart response
 	// is not reported as final success. Already-satisfied passwords do not write
 	// anything, so a single read-back is enough for them.
-	deadline := time.Now().Add(s.verifyTimeout)
 	requiredStability := s.stabilityInterval
 	if applied.AlreadyDone {
 		requiredStability = 0
 	}
+	verified, lastMismatch, lastErr := s.verifyDeviceUntilStable(
+		ctx, d, dev, creds, baseline, targets, desired, baselineByID, nonTargets, requiredStability,
+	)
+
+	// If verification failed, retry the write exactly once for this device
+	// (using the same desired keys), then verify one final time. This catches
+	// devices that occasionally drop or ignore the first write without
+	// creating an endless apply/verify loop.
+	reapplied := false
+	retryErr := ""
+	if !verified && ctx.Err() == nil {
+		reapplied = true
+		retryErr = s.retryDeviceChange(ctx, d, dev, creds, desired)
+		if sleepCtx(ctx, initialDelay) {
+			verified, lastMismatch, lastErr = s.verifyDeviceUntilStable(
+				ctx, d, dev, creds, baseline, targets, desired, baselineByID, nonTargets, requiredStability,
+			)
+		}
+	}
+
+	if verified {
+		res.Status = "success"
+		switch {
+		case applied.AlreadyDone:
+			res.Message = fmt.Sprintf("All %d targeted WiFi network(s) already used this password; verified.", len(desired))
+		case rollbackKeys != nil:
+			res.Message = fmt.Sprintf("Previous password restored and verified on %d WiFi network(s).", len(desired))
+		case uncertain:
+			res.Message = fmt.Sprintf("Save response was interrupted, but the new password was verified on %d WiFi network(s).", len(desired))
+		default:
+			res.Message = fmt.Sprintf("New password verified on %d WiFi network(s).", len(desired))
+		}
+		res.FinishedAt = time.Now().UTC()
+		return res
+	}
+
+	res.Status = "unverified"
+	res.FinishedAt = time.Now().UTC()
+	retryNote := ""
+	if reapplied {
+		if retryErr != "" {
+			retryNote = " (one re-apply attempt failed: " + retryErr + ")"
+		} else {
+			retryNote = " (one re-apply attempt was made)"
+		}
+	}
+	switch {
+	case lastMismatch != "":
+		res.Message = "Device is reachable, but read-back verification failed: " + lastMismatch + retryNote
+	case uncertain:
+		if lastErr == "" {
+			lastErr = "no response"
+		}
+		res.Message = fmt.Sprintf("Save response was lost and the device did not confirm the change within %s: %s%s", s.verifyTimeout, lastErr, retryNote)
+	default:
+		if lastErr == "" {
+			lastErr = "no confirmation from device"
+		}
+		res.Message = fmt.Sprintf("Device did not come back for verification within %s: %s%s", s.verifyTimeout, lastErr, retryNote)
+	}
+	res.Message = strings.TrimSpace(res.Message)
+	return res
+}
+
+// verifyDeviceUntilStable polls until every targeted interface has the desired
+// key and all unrelated settings remain unchanged for requiredStability. It
+// returns the verification result plus the last mismatch or connection error.
+func (s *Server) verifyDeviceUntilStable(
+	ctx context.Context,
+	d driver.Driver,
+	dev store.Device,
+	creds driver.Credentials,
+	baseline driver.Snapshot,
+	targets map[string]targetMeta,
+	desired map[string]string,
+	baselineByID map[string]driver.WiFiInterface,
+	nonTargets map[string]driver.WiFiInterface,
+	requiredStability time.Duration,
+) (bool, string, string) {
+	deadline := time.Now().Add(s.verifyTimeout)
 	lastErr := ""
 	lastMismatch := ""
 	var stableSince time.Time
@@ -218,20 +297,8 @@ func (s *Server) runDeviceChange(ctx context.Context, dev store.Device, rollback
 						stableSince = time.Now()
 					}
 					if time.Since(stableSince) >= requiredStability {
-						res.Status = "success"
-						switch {
-						case applied.AlreadyDone:
-							res.Message = fmt.Sprintf("All %d targeted WiFi network(s) already used this password; verified.", len(desired))
-						case rollbackKeys != nil:
-							res.Message = fmt.Sprintf("Previous password restored and verified on %d WiFi network(s).", len(desired))
-						case uncertain:
-							res.Message = fmt.Sprintf("Save response was interrupted, but the new password was verified on %d WiFi network(s).", len(desired))
-						default:
-							res.Message = fmt.Sprintf("New password verified on %d WiFi network(s).", len(desired))
-						}
-						res.FinishedAt = time.Now().UTC()
 						ac()
-						return res
+						return true, "", ""
 					}
 				} else {
 					lastMismatch = mismatch
@@ -248,7 +315,7 @@ func (s *Server) runDeviceChange(ctx context.Context, dev store.Device, rollback
 			stableSince = time.Time{}
 		}
 		if ctx.Err() != nil || !time.Now().Before(deadline) {
-			break
+			return false, lastMismatch, lastErr
 		}
 		wait := s.pollInterval
 		if !stableSince.IsZero() && requiredStability > 0 {
@@ -257,22 +324,37 @@ func (s *Server) runDeviceChange(ctx context.Context, dev store.Device, rollback
 			}
 		}
 		if !sleepCtx(ctx, wait) {
-			break
+			return false, lastMismatch, lastErr
 		}
 	}
+}
 
-	res.Status = "unverified"
-	res.FinishedAt = time.Now().UTC()
-	switch {
-	case lastMismatch != "":
-		res.Message = "Device is reachable, but read-back verification failed: " + lastMismatch
-	case uncertain:
-		res.Message = fmt.Sprintf("Save response was lost and the device did not confirm the change within %s: %s", s.verifyTimeout, lastErr)
-	default:
-		res.Message = fmt.Sprintf("Device did not come back for verification within %s: %s", s.verifyTimeout, lastErr)
+// retryDeviceChange performs the single allowed re-apply attempt for a device
+// whose first change could not be verified. It returns a non-empty error
+// description only for a definitive failure (not an uncertain write).
+func (s *Server) retryDeviceChange(
+	ctx context.Context,
+	d driver.Driver,
+	dev store.Device,
+	creds driver.Credentials,
+	desired map[string]string,
+) string {
+	openCtx, cancelOpen := context.WithTimeout(ctx, s.openTimeout)
+	sess, err := d.Open(openCtx, dev.BaseURL, creds)
+	cancelOpen()
+	if err != nil {
+		return "could not log in: " + err.Error()
 	}
-	res.Message = strings.TrimSpace(res.Message)
-	return res
+	applyCtx, cancelApply := context.WithTimeout(ctx, s.callTimeout)
+	retryRes, applyErr := sess.ApplyAPKeys(applyCtx, desired)
+	cancelApply()
+	closeCtx, cancelClose := context.WithTimeout(context.Background(), 3*time.Second)
+	_ = sess.Close(closeCtx)
+	cancelClose()
+	if applyErr != nil && !retryRes.Uncertain && !errors.Is(applyErr, driver.ErrOutcomeUnknown) {
+		return applyErr.Error()
+	}
+	return ""
 }
 
 // verifySnapshot checks that every targeted interface has its desired key and

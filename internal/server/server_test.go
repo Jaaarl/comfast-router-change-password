@@ -28,6 +28,8 @@ type fakeDeviceState struct {
 	workMode       string
 	combine        bool
 	applyCalls     int
+	applyAttempts  int
+	applyNoopCount int
 	lastApplied    map[string]string
 	openCalls      int
 	flapAfterApply bool
@@ -92,11 +94,11 @@ func (s *fakeSession) Snapshot(context.Context) (driver.Snapshot, error) {
 func (s *fakeSession) ApplyAPKeys(_ context.Context, keys map[string]string) (driver.ApplyResult, error) {
 	s.dev.mu.Lock()
 	defer s.dev.mu.Unlock()
+	s.dev.applyAttempts++
 	if s.dev.lastApplied == nil {
 		s.dev.lastApplied = map[string]string{}
 	}
 	var changes []driver.KeyChange
-	changed := 0
 	for i := range s.dev.interfaces {
 		iface := &s.dev.interfaces[i]
 		newKey, ok := keys[iface.ID]
@@ -106,18 +108,31 @@ func (s *fakeSession) ApplyAPKeys(_ context.Context, keys map[string]string) (dr
 		if !iface.CanChangeKey {
 			return driver.ApplyResult{}, errors.New("fake: interface not changeable")
 		}
-		if iface.CurrentKey != newKey {
-			changed++
-		}
 		changes = append(changes, driver.KeyChange{
 			InterfaceID: iface.ID, IfName: iface.IfName, Band: iface.Band,
 			SSID: iface.SSID, OldKey: iface.CurrentKey, NewKey: newKey,
 		})
-		iface.CurrentKey = newKey
-		s.dev.lastApplied[iface.ID] = newKey
 	}
 	if len(changes) != len(keys) {
 		return driver.ApplyResult{}, errors.New("fake: unknown interface")
+	}
+	if s.dev.applyNoopCount > 0 {
+		// Simulate a device that acknowledges a save without committing it.
+		s.dev.applyNoopCount--
+		return driver.ApplyResult{Changes: changes}, nil
+	}
+	changed := 0
+	for i := range s.dev.interfaces {
+		iface := &s.dev.interfaces[i]
+		newKey, ok := keys[iface.ID]
+		if !ok {
+			continue
+		}
+		if iface.CurrentKey != newKey {
+			changed++
+		}
+		iface.CurrentKey = newKey
+		s.dev.lastApplied[iface.ID] = newKey
 	}
 	if changed > 0 {
 		s.dev.applyCalls++
@@ -419,6 +434,59 @@ func TestPostSaveFlapRequiresStableReadBack(t *testing.T) {
 	}
 	if a.dev.flapOnSnapshot {
 		t.Fatal("fake flap was never triggered")
+	}
+}
+
+func TestVerificationRetriesApplyOnceAndSucceeds(t *testing.T) {
+	a := newTestApp(t)
+	a.app.verifyTimeout = 150 * time.Millisecond
+	// The first save is acknowledged but does not commit; the one allowed
+	// re-apply should commit and pass verification.
+	a.dev.applyNoopCount = 1
+	devID := a.setupAndAddDevice()
+
+	out := a.doJSON("POST", "/api/change", map[string]any{
+		"device_ids": []string{devID}, "mode": "custom", "password": "MerryBerry",
+	}, true, 200)
+	job := out["job"].(map[string]any)
+	if job["status"] != "success" {
+		t.Fatalf("retry should have verified the change: %+v", job)
+	}
+	if a.dev.applyAttempts != 2 {
+		t.Fatalf("apply attempts = %d, want 2 (initial + one re-apply)", a.dev.applyAttempts)
+	}
+	for _, iface := range a.dev.interfaces {
+		if (iface.ID == "wlan0" || iface.ID == "wlan8") && iface.CurrentKey != "MerryBerry" {
+			t.Fatalf("%s was not updated after re-apply: %+v", iface.ID, iface)
+		}
+	}
+}
+
+func TestVerificationReapplyHappensOnlyOnce(t *testing.T) {
+	a := newTestApp(t)
+	a.app.verifyTimeout = 120 * time.Millisecond
+	// Every save is acknowledged without committing. Verification must not
+	// enter an endless re-apply loop; it should try exactly once more.
+	a.dev.applyNoopCount = 10
+	devID := a.setupAndAddDevice()
+
+	out := a.doJSON("POST", "/api/change", map[string]any{
+		"device_ids": []string{devID}, "mode": "custom", "password": "MerryBerry",
+	}, true, 200)
+	job := out["job"].(map[string]any)
+	if job["status"] != "partial" {
+		t.Fatalf("job status = %v, want partial for unverified device: %+v", job["status"], job)
+	}
+	res := job["devices"].([]any)[0].(map[string]any)
+	if res["status"] != "unverified" {
+		t.Fatalf("device status = %v, want unverified", res["status"])
+	}
+	msg, _ := res["message"].(string)
+	if !strings.Contains(msg, "read-back verification failed") || !strings.Contains(msg, "one re-apply attempt was made") {
+		t.Fatalf("unverified message does not explain the failure and retry: %q", msg)
+	}
+	if a.dev.applyAttempts != 2 {
+		t.Fatalf("apply attempts = %d, want exactly 2 (initial + one re-apply)", a.dev.applyAttempts)
 	}
 }
 
