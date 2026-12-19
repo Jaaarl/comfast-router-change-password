@@ -25,7 +25,7 @@ import (
 )
 
 const (
-	Version       = "1.1.0"
+	Version       = "1.1.1"
 	sessionCookie = "wifirotate_session"
 	sessionTTL    = 12 * time.Hour
 	maxDevices    = 24

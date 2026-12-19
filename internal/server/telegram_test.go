@@ -534,7 +534,7 @@ func TestTelegramBotChangeFlowRequiresAppPasswordAndNotifiesGroupOnly(t *testing
 
 	// Start /change; it must ask for the app password.
 	dispatchTelegramUpdate(t, a, tg, privateTGUpdate(111, 4, "/change"))
-	requireLastContains(t, tg, "111", "app password")
+	authPrompt := requireLastContains(t, tg, "111", "app password")
 
 	// Wrong app password is rejected and rate-limit count decremented.
 	dispatchTelegramUpdate(t, a, tg, privateTGUpdate(111, 5, "definitely-wrong"))
@@ -549,6 +549,28 @@ func TestTelegramBotChangeFlowRequiresAppPasswordAndNotifiesGroupOnly(t *testing
 	prompt := requireLastContains(t, tg, "111", "Authorized for 10 minutes", "1. <b>HomeNet</b>", "2. <b>GuestNet</b>", "Tap the SSID button below")
 	if strings.Contains(prompt.Text, "Reply with number(s)") {
 		t.Fatalf("prompt still tells the user to reply with numbers:\n%s", prompt.Text)
+	}
+
+	// The bot deletes the app-password message, the auth prompt after
+	// authentication, and the refresh progress message after refreshing.
+	if _, ok := tg.messageByID("111", authPrompt.MessageID); ok {
+		t.Fatalf("app-password prompt was not deleted after successful authentication")
+	}
+	foundAuthPromptDelete := false
+	foundRefreshDelete := false
+	for _, d := range tg.deleteSnapshot() {
+		if d.ChatID == "111" && d.MessageID == authPrompt.MessageID && strings.Contains(d.Text, "Please send your <b>app password</b>") {
+			foundAuthPromptDelete = true
+		}
+		if d.ChatID == "111" && strings.Contains(d.Text, "App password accepted. Refreshing all saved devices") {
+			foundRefreshDelete = true
+		}
+	}
+	if !foundAuthPromptDelete {
+		t.Fatalf("auth prompt deletion not recorded: %+v", tg.deleteSnapshot())
+	}
+	if !foundRefreshDelete {
+		t.Fatalf("refresh progress message was not deleted after refresh: %+v", tg.deleteSnapshot())
 	}
 
 	// The bot makes a best-effort attempt to delete the app-password message.
@@ -575,11 +597,11 @@ func TestTelegramBotChangeFlowRequiresAppPasswordAndNotifiesGroupOnly(t *testing
 	dispatchTelegramUpdate(t, a, tg, privateTGUpdate(111, 7, "short"))
 	requireLastContains(t, tg, "111", "8 to 63", "Send it again")
 
-	// Valid new password is acknowledged without echoing it, then confirmed.
+	// Valid new password is shown on the confirmation prompt and then confirmed.
 	dispatchTelegramUpdate(t, a, tg, privateTGUpdate(111, 8, "BotGuestPass1"))
-	confirmMsg := requireLastContains(t, tg, "111", "Confirm password change", "Target SSID(s): GuestNet", "13 characters", "Tap a button below to confirm or cancel")
-	if strings.Contains(confirmMsg.Text, "BotGuestPass1") {
-		t.Fatalf("confirmation prompt echoed the new password: %s", confirmMsg.Text)
+	confirmMsg := requireLastContains(t, tg, "111", "Confirm password change", "Target SSID(s): GuestNet", "New password: <code>BotGuestPass1</code>", "Tap a button below to confirm or cancel")
+	if strings.Contains(confirmMsg.Text, "hidden") || strings.Contains(confirmMsg.Text, "characters") {
+		t.Fatalf("confirmation prompt still hides the new password: %s", confirmMsg.Text)
 	}
 	if strings.Contains(confirmMsg.Text, "Reply") && strings.Contains(confirmMsg.Text, "yes") {
 		t.Fatalf("confirmation prompt still tells the user to reply yes:\n%s", confirmMsg.Text)
@@ -620,6 +642,18 @@ func TestTelegramBotChangeFlowRequiresAppPasswordAndNotifiesGroupOnly(t *testing
 	}
 	if !foundApplyingDelete {
 		t.Fatalf("applying message was not deleted after completion: %+v", tg.deleteSnapshot())
+	}
+	if _, ok := tg.messageByID("111", confirmMsg.MessageID); ok {
+		t.Fatalf("confirmation prompt was not deleted after confirming")
+	}
+	foundConfirmDelete := false
+	for _, d := range tg.deleteSnapshot() {
+		if d.ChatID == "111" && d.MessageID == confirmMsg.MessageID && strings.Contains(d.Text, "Confirm password change") {
+			foundConfirmDelete = true
+		}
+	}
+	if !foundConfirmDelete {
+		t.Fatalf("confirmation prompt deletion not recorded: %+v", tg.deleteSnapshot())
 	}
 
 	// The new password must appear exactly once and only in the configured
@@ -786,9 +820,12 @@ func TestTelegramInlineButtonsSelectSSIDAndConfirm(t *testing.T) {
 		t.Fatalf("selection keyboard was not removed after choosing an SSID: %+v", got)
 	}
 
-	// Sending the new password shows the Yes/Cancel confirmation buttons.
+	// Sending the new password shows it on the Yes/Cancel confirmation prompt.
 	dispatchTelegramUpdate(t, a, tg, privateTGUpdate(111, 1004, "ButtonPass1"))
-	confirmMsg := requireLastContains(t, tg, "111", "Confirm password change", "Target SSID(s): GuestNet", "11 characters", "Tap a button below to confirm or cancel")
+	confirmMsg := requireLastContains(t, tg, "111", "Confirm password change", "Target SSID(s): GuestNet", "New password: <code>ButtonPass1</code>", "Tap a button below to confirm or cancel")
+	if strings.Contains(confirmMsg.Text, "hidden") || strings.Contains(confirmMsg.Text, "characters") {
+		t.Fatalf("confirmation prompt still hides the new password:\n%s", confirmMsg.Text)
+	}
 	if strings.Contains(confirmMsg.Text, "Reply") && strings.Contains(confirmMsg.Text, "yes") {
 		t.Fatalf("confirmation prompt still tells the user to reply yes:\n%s", confirmMsg.Text)
 	}
@@ -826,9 +863,17 @@ func TestTelegramInlineButtonsSelectSSIDAndConfirm(t *testing.T) {
 	if !foundApplyingDelete {
 		t.Fatalf("applying message was not deleted after completion: %+v", tg.deleteSnapshot())
 	}
-	clearedConfirm, _ := tg.messageByID("111", confirmMsg.MessageID)
-	if got := decodeInlineKeyboard(t, clearedConfirm.ReplyMarkup); len(got.InlineKeyboard) != 0 {
-		t.Fatalf("confirmation keyboard was not removed after Yes: %+v", got)
+	if _, ok := tg.messageByID("111", confirmMsg.MessageID); ok {
+		t.Fatalf("confirmation prompt was not deleted after Yes")
+	}
+	foundConfirmDelete := false
+	for _, d := range tg.deleteSnapshot() {
+		if d.ChatID == "111" && d.MessageID == confirmMsg.MessageID && strings.Contains(d.Text, "Confirm password change") {
+			foundConfirmDelete = true
+		}
+	}
+	if !foundConfirmDelete {
+		t.Fatalf("confirmation prompt deletion not recorded: %+v", tg.deleteSnapshot())
 	}
 	answeredConfirmed := false
 	for _, ans := range tg.answerSnapshot() {
@@ -1138,13 +1183,13 @@ func TestTelegramChangeRefreshesAllDevicesBeforeListingSSIDs(t *testing.T) {
 		t.Fatalf("prompt still shows stale SSID:\n%s", prompt.Text)
 	}
 	progress := false
-	for _, m := range tg.snapshot() {
-		if m.ChatID == "111" && strings.Contains(m.Text, "Refreshing all saved devices") {
+	for _, d := range tg.deleteSnapshot() {
+		if d.ChatID == "111" && strings.Contains(d.Text, "App password accepted. Refreshing all saved devices") {
 			progress = true
 		}
 	}
 	if !progress {
-		t.Fatalf("bot did not announce the all-device refresh: %+v", tg.snapshot())
+		t.Fatalf("refresh progress message was not deleted after refresh: %+v", tg.deleteSnapshot())
 	}
 	a.dev.mu.Lock()
 	afterOpens := a.dev.openCalls

@@ -665,17 +665,18 @@ type telegramSSIDOption struct {
 }
 
 type telegramFlow struct {
-	UserID           int64
-	ChatID           int64
-	Stage            string
-	Expires          time.Time
-	AuthUntil        time.Time
-	Available        []telegramSSIDOption
-	Targets          []string
-	DeviceIDs        []string
-	NewPassword      string
-	PromptMessageID  int64
-	ConfirmMessageID int64
+	UserID              int64
+	ChatID              int64
+	Stage               string
+	Expires             time.Time
+	AuthUntil           time.Time
+	Available           []telegramSSIDOption
+	Targets             []string
+	DeviceIDs           []string
+	NewPassword         string
+	AuthPromptMessageID int64
+	PromptMessageID     int64
+	ConfirmMessageID    int64
 }
 
 func telegramHelpText() string {
@@ -874,20 +875,28 @@ func (t *telegramService) beginChangeFlow(client *tgClient, chatID, userID int64
 		Expires: now.Add(5 * time.Minute),
 	}
 	t.mu.Unlock()
-	t.reply(client, chatID, "🔐 Please send your <b>app password</b> to continue.\n\nIt will be used once for this request and is not stored. Send /cancel to abort.")
+	promptID := t.replyWithKeyboard(client, chatID, "🔐 Please send your <b>app password</b> to continue.\n\nIt will be used once for this request and is not stored. Send /cancel to abort.", nil)
+	if promptID > 0 {
+		t.mu.Lock()
+		if f := t.flows[chatID]; f != nil && f.UserID == userID && f.Stage == flowAwaitAppPassword {
+			f.AuthPromptMessageID = promptID
+		}
+		t.mu.Unlock()
+	}
 }
 
 func (t *telegramService) cancelFlow(client *tgClient, chatID, userID int64) {
 	t.mu.Lock()
 	f, ok := t.flows[chatID]
 	matched := ok && f.UserID == userID
-	var promptID, confirmID int64
+	var authPromptID, promptID, confirmID int64
 	if matched {
-		promptID, confirmID = f.PromptMessageID, f.ConfirmMessageID
+		authPromptID, promptID, confirmID = f.AuthPromptMessageID, f.PromptMessageID, f.ConfirmMessageID
 		delete(t.flows, chatID)
 	}
 	t.mu.Unlock()
 	if matched {
+		t.deleteTelegramMessage(client, chatID, authPromptID)
 		t.clearKeyboard(client, chatID, promptID)
 		t.clearKeyboard(client, chatID, confirmID)
 		t.reply(client, chatID, "Cancelled.")
@@ -984,10 +993,20 @@ func (t *telegramService) handleFlowMessage(client *tgClient, cfg store.Telegram
 			return
 		}
 
-		t.reply(client, chatID, "🔄 App password accepted. Refreshing all saved devices to get the latest SSIDs…")
+		t.mu.Lock()
+		authPromptID := int64(0)
+		if f := t.flows[chatID]; f != nil && f.UserID == userID && f.Stage == flowAwaitAppPassword {
+			authPromptID = f.AuthPromptMessageID
+			f.AuthPromptMessageID = 0
+		}
+		t.mu.Unlock()
+		t.deleteTelegramMessage(client, chatID, authPromptID)
+
+		refreshMsgID := t.replyWithKeyboard(client, chatID, "🔄 App password accepted. Refreshing all saved devices to get the latest SSIDs…", nil)
 		refreshCtx, cancelRefresh := context.WithTimeout(context.Background(), refreshAllTimeout)
 		_, failed := t.srv.refreshAllDevices(refreshCtx)
 		cancelRefresh()
+		t.deleteTelegramMessage(client, chatID, refreshMsgID)
 		now = time.Now()
 		choices := t.srv.telegramSSIDChoices()
 		if len(choices) == 0 {
@@ -1068,7 +1087,6 @@ func (t *telegramService) handleFlowMessage(client *tgClient, cfg store.Telegram
 		flow.NewPassword = raw
 		flow.Stage = flowAwaitConfirm
 		targets := append([]string(nil), flow.Targets...)
-		newLen := len(raw)
 		t.mu.Unlock()
 
 		var targetLabels []string
@@ -1076,8 +1094,8 @@ func (t *telegramService) handleFlowMessage(client *tgClient, cfg store.Telegram
 			targetLabels = append(targetLabels, html.EscapeString(tgt))
 		}
 		confirmID := t.replyWithKeyboard(client, chatID, fmt.Sprintf(
-			"<b>Confirm password change?</b>\nTarget SSID(s): %s\nNew password: %d characters (hidden)\n\nTap a button below to confirm or cancel.",
-			strings.Join(targetLabels, ", "), newLen), confirmKeyboard())
+			"<b>Confirm password change?</b>\nTarget SSID(s): %s\nNew password: <code>%s</code>\n\nTap a button below to confirm or cancel.",
+			strings.Join(targetLabels, ", "), html.EscapeString(raw)), confirmKeyboard())
 		if confirmID > 0 {
 			t.mu.Lock()
 			if f := t.flows[chatID]; f != nil && f.UserID == userID && f.Stage == flowAwaitConfirm {
@@ -1212,7 +1230,7 @@ func (t *telegramService) confirmChange(client *tgClient, chatID, userID int64) 
 	}
 	delete(t.flows, chatID)
 	t.mu.Unlock()
-	t.clearKeyboard(client, chatID, confirmID)
+	t.deleteTelegramMessage(client, chatID, confirmID)
 	applyingID := t.replyWithKeyboard(client, chatID, "Applying password change… I will reply when it finishes.", nil)
 	go func() {
 		defer func() { <-t.jobSem }()
