@@ -7,13 +7,14 @@ A small, memory-conscious web app for changing the WiFi passwords of routers and
 - **COMFAST** access points using the SHpack JSON CGI API - verified live against the **COMFAST CF-EW72V2**, firmware **CF-EW72V2-V2.6.0.1**.
 - **TP-Link Archer A6 V4** using the encrypted SU/MER RPC API of firmware 1.12/1.13 - verified live against **Archer A6 4.0**, firmware **1.13.6 Build 240430 Rel.54880n(5553)**, in Smart Connect mode; Smart Connect off mode is covered by the bundled protocol emulator tests.
 - **OpenWrt LuCI/ubus** (modern JavaScript LuCI) - verified live against a **COMFAST CF-E314N v2** running **OpenWrt 25.12.0 r32713-f919e7899d** (`comfast,cf-e314n-v2`). Reads and writes wireless AP interfaces through UCI over ubus, including per-SSID key changes and rollback.
+- **TP-Link EAP standalone** access points using the legacy `/data/*.json` web API - verified live against a **TP-Link EAP110-Outdoor**, firmware **5.0.7 Build 20230410 Rel. 69645(5553)**, hardware 3.0, for per-SSID key changes and rollback.
 
 ## What it does
 
 - Add a router/AP once (URL, admin username, admin password); credentials are encrypted at rest.
 - Shows device info, work mode, AP interfaces, and bridge/repeater uplink SSID.
 - **Automatic device refresh.** Every time you sign in or open/reload the app dashboard, every saved device is re-probed so **Last seen**, firmware/model info and the current SSID/interface list reflect the router's live state. Failed probes keep the previous snapshot and show the error on the device card. Refresh passes run with at most 3 concurrent workers and are serialized with jobs on the same device; the manual per-device **Refresh** button remains available.
-  - Saved-device refreshes reuse the driver already identified when the device was added; COMFAST / TP-Link / OpenWrt auto-detection only runs when adding a new device. This prevents unnecessary COMFAST probes against a saved Archer A6 or OpenWrt router.
+  - Saved-device refreshes reuse the driver already identified when the device was added; COMFAST / TP-Link / OpenWrt / EAP auto-detection only runs when adding a new device. This prevents unnecessary probes against a saved device.
   - For TP-Link Archer A6 read-only operations (login, device-info read and WiFi snapshot), transient `HTTP 408` (busy/timeout), `429`, `5xx` and timeout/EOF responses are retried with increasing backoff (up to 5 attempts). Writes are never auto-retried. If the router stays busy, the error explains that and suggests closing the Archer A6 web UI/Tether app and trying Refresh again.
 - **Per-SSID selection.** The change panel lists every enabled, password-protected SSID name available on the selected devices with a checkbox (`Select all` / `Clear` shortcuts included). Nothing is changed unless its SSID checkbox is checked. Unchecked SSIDs on the same router keep their current passwords, and the backend verifies they stayed unchanged.
 - One-click password change for the checked SSIDs across selected devices:
@@ -25,6 +26,7 @@ A small, memory-conscious web app for changing the WiFi passwords of routers and
   - On COMFAST SHpack, combined mode (`combine_wifi.enable=1`) is kept enabled and both bands of each unified SSID get the same password; separate-band SSIDs can be targeted individually by SSID name.
   - On TP-Link, **Smart Connect** state is detected and preserved: when Smart Connect is on, both enabled host bands form one unified host SSID/password (selecting that SSID changes both host bands and conflicting per-band passwords are rejected); guest and IoT BSSIDs remain independent and can be selected individually. When Smart Connect is off, host bands are independent too, and Smart Connect is never turned on by the app.
   - On OpenWrt, each `wifi-iface` AP section is independent; radios/bands are mapped from the UCI `wifi-device` settings, and only targeted AP sections have their `key` changed.
+  - On standalone TP-Link EAP, each SSID slot is independent (for example `radio0-ssid1`/`radio0-ssid2` on 2.4 GHz). Only the targeted SSID's `psk_key` is changed; other SSIDs, radio state, guest, rate-limit, hidden/broadcast and security settings are preserved.
 - After saving, the app logs in again, waits for the device to come back, and verifies:
   - every targeted interface has the new key,
   - SSIDs and work mode are unchanged,
@@ -74,6 +76,15 @@ Verified live against a **COMFAST CF-E314N v2** (`comfast,cf-e314n-v2`) running 
 - The driver normalized the LuCI admin path to the router root, logged in through LuCI (`root`), and read `system.board` over ubus: model `COMFAST CF-E314N v2`, firmware `OpenWrt 25.12.0 r32713-f919e7899d`.
 - The wireless snapshot exposed three AP sections on `radio0` (2.4 GHz): the disabled/open `default_radio0` SSID (`OpenWrt`), and two enabled, changeable `psk2+ccmp` networks (`wifinet1` = `lagoland` on `phy0-ap0`, `wifinet2` = `lagoland cctv` on `phy0-ap1`), with the correct enabled/changeable flags.
 - A controlled live write test changed **only** the guest `wifinet2` (`lagoland cctv`) key through UCI `set` -> `apply` (rollback protected) -> `confirm`. A fresh login verified the host `wifinet1` (`lagoland`) key and the disabled open SSID were untouched, then the driver rolled back `wifinet2` and a final fresh login confirmed the original guest key was restored. No credentials are printed in test logs.
+
+### TP-Link EAP110-Outdoor live verification
+
+Verified live against a **TP-Link EAP110-Outdoor** (`192.168.0.210`), firmware **5.0.7 Build 20230410 Rel. 69645(5553)**, hardware 3.0:
+
+- Driver auto-detection identified the device as `tplink-eap` and reported `TP-Link EAP110-Outdoor`, firmware `5.0.7 Build 20230410 Rel. 69645(5553)`, board `3.0`, LAN IP `192.168.0.210`.
+- The snapshot listed both enabled, changeable 2.4 GHz WPA/WPA2-PSK SSIDs: `radio0-ssid1` (`lagoland cctv`) and `radio0-ssid2` (`lagoland`).
+- A controlled live per-SSID change updated **only** `radio0-ssid1`'s password through the `/data/wireless.ssids.json` `operation=update` form protocol. A fresh login confirmed the new guest key, while the `lagoland` host SSID and all unrelated SSID fields stayed unchanged.
+- The driver then rolled back `radio0-ssid1`; a final fresh login confirmed both original keys were restored. No credentials are printed in test logs.
 
 ## Quick start
 
@@ -166,11 +177,11 @@ GOOS=linux GOARCH=arm GOARM=7 go build -trimpath -ldflags "-s -w" -o dist/wifiro
 - Runs `go test ./...` and `go vet ./...`.
 - Cross-compiles static (`CGO_ENABLED=0`) binaries for Linux ARMv7, Linux ARM64, Linux x86_64, Linux x86 (32-bit) and Windows x86_64, plus `wifirotate.service` and `SHA256SUMS.txt`.
 - Uploads everything as the workflow artifact **`wifirotate-binaries`** (download it from the completed Actions run).
-- When you push a version tag such as `v1.0.0`, it also creates/updates the matching **GitHub Release** and attaches all binaries, the systemd service and checksums automatically.
+- When you push a version tag such as `v1.1.0`, it also creates/updates the matching **GitHub Release** and attaches all binaries, the systemd service and checksums automatically.
 
 ```bash
-git tag -a v1.0.0 -m "WiFi Rotator v1.0.0"
-git push origin v1.0.0
+git tag -a v1.1.0 -m "WiFi Rotator v1.1.0"
+git push origin v1.1.0
 # Then open the repository's Releases page (or Actions run) to download.
 ```
 
@@ -212,7 +223,7 @@ Run the Pi on a **wired Ethernet connection or a separate management network**. 
 - API responses never include stored router admin passwords or keys from snapshots. The Telegram bot token is never returned by the API (only a `bot_token_set` flag); saving with a blank token keeps it. Job results intentionally show old/new WiFi keys to the signed-in app user.
 - Telegram notifications send new/restored WiFi passwords for successful/unverified changes **only** to the configured group chat (numeric group IDs must be negative). Anyone in that group can read them, so use a private group. Change notifications never include old passwords or router admin credentials. The private-chat bot flow requires the app password, has a 5-failure/10-minute per-user limit, uses a 10-minute authorization window, attempts to delete the app-password message, and does not echo new passwords in the private chat. Notification failures are logged with the token redacted.
 - Telegram bot commands are accepted only in private chats (only `/id` responds in groups); optional allowed user IDs add a second gate on top of the app password. The bot makes outbound HTTPS requests only; no webhook is exposed. The stored update offset is advanced before a command is processed so a restart/crash cannot replay a password-changing command.
-- Router management interfaces (including COMFAST's and OpenWrt's) are HTTP-only unless local HTTPS is enabled; use a trusted LAN or VPN. The app does not trust proxy headers and rate-limits failed app sign-ins per source IP.
+- Router management interfaces (including COMFAST's, OpenWrt's and TP-Link EAP's) are HTTP-only unless local HTTPS is enabled; use a trusted LAN or VPN. The app does not trust proxy headers and rate-limits failed app sign-ins per source IP.
 - TP-Link allows only one local management session/token generation at a time; being logged into the router's own web UI can invalidate the app's session, and a fresh login may log the browser out. During router busy periods its web server can also return HTTP 408 Request Timeout; read-only refresh/login requests retry this automatically, and a persistent error means the router is still busy — close the Archer A6 web UI/Tether app and try Refresh again. The driver authenticates freshly for each operation and logs out when done.
 
 ## API overview
@@ -307,6 +318,26 @@ Notes and limitations:
 - Multiple AP sections with the same SSID are all targeted when that SSID name is selected (consistent with the app's per-SSID selection); station/uplink sections are never modified.
 - Changing keys triggers the normal LuCI/UCI apply (`config.change` reload) so WiFi clients reconnect with the new password; the router is left with all unrelated UCI settings untouched.
 
+## TP-Link EAP standalone driver details
+
+The driver in `internal/drivers/eap` targets standalone TP-Link EAP access points using the legacy `/data/*.json` web UI (verified on **EAP110-Outdoor** firmware 5.0.7).
+
+1. **Login:** `POST /` with form fields `username` and uppercase MD5 `password`; the returned `JSESSIONID` cookie authenticates `/data/*.json` requests. Data requests carry the browser user agent, `X-Requested-With: XMLHttpRequest` and a `Referer` header (the router rejects requests without them with a `timeout` response). Logout uses `GET /logout.html`.
+2. **Device info:** `GET /data/status.device.json?operation=read` gives model (`EAP110-Outdoor`), firmware, hardware version, MAC and IP; `GET /data/sysmod.json` reports single/dual-radio capability.
+3. **Reading SSIDs:** `POST /data/wireless.basic.json` (`operation=read&radioID=0`) reports whether the radio is `on`/`off`; `POST /data/wireless.ssids.json` (`operation=load&radioID=0`) returns the SSID rows. Each row is exposed as `radio0-ssid<key>` (2.4 GHz; `radio1-ssid<key>` at 5 GHz on multi-radio devices) with SSID, hidden/broadcast state, security label and enabled state.
+4. **Targeting rules:** A row is enabled when the radio is on and the SSID is non-empty. Only WPA/WPA2-Personal rows (`securityMode=3`) with a non-empty `psk_key` are changeable; open, WEP and enterprise rows are listed but not targeted. `ssidbcast=0` is shown as hidden. Radio `off` marks all its SSIDs disabled.
+5. **Password changes:** all requested interface IDs and keys are validated before any write. For each changed SSID the driver sends the same form as the EAP web UI:
+   - `POST /data/wireless.ssids.json` with `operation=update`, `index`, `key`, `radioID`, and JSON strings `old` and `new`;
+   - `new` preserves the form fields (`ssidname`, `ssidbcast`, `securityMode`, `psk_version`, `psk_cipher`, `psk_key`, `psk_key_update`, `wpa_version`, `guest`, `limit`, rate-limit values when enabled and units) and changes only `psk_key`;
+   - unchanged keys are skipped (idempotent); failed updates return an uncertain outcome so the job runner verifies read-back.
+6. **Verification and rollback:** the job runner opens a fresh session, reads the SSID list again, verifies the targeted key and that unrelated SSIDs/fields are unchanged; rollback writes the recorded old key through the same path.
+
+Notes and limitations:
+
+- Verified live on a single-radio EAP110-Outdoor; multi-radio 5 GHz and rate-limit-enabled rows are covered by the bundled emulator tests.
+- This driver targets the legacy standalone `/data/*.json` API (the EAP110-Outdoor firmware 5.0.7 UI). Omada controller-managed devices or newer EAP firmware using a different web API are not covered by this driver.
+- The EAP110-Outdoor is a 2.4 GHz access point; changing an SSID key restarts its WiFi. Wi-Fi clients reconnect using the new password.
+
 ## Tests
 
 ```bash
@@ -319,8 +350,10 @@ go vet ./...
 - `internal/tplinkemu`: in-memory Archer A6 V4 SU/MER RPC emulator (challenge token, 1024-bit test RSA key exchange, AES-128-CBC encrypted RPC frames, signature/sequence validation, host/guest/IoT block reads/writes, Smart Connect, logout challenge rotation, write-failure injection).
 - `internal/drivers/openwrt`: LuCI/ubus emulator tests for login and full LuCI admin URL normalization, wrong-password rejection, device info/snapshot, single-radio and dual-band 2.4/5 GHz mappings, enabled/disabled/open/SAE/hidden/radio-disabled rules, targeted key changes preserving every other UCI field and station uplink, special-character keys with spaces/`&`, idempotent applies, rollback to exact baseline, validation-before-write, UCI set/apply/confirm counts and logout.
 - `internal/openwrtemu`: in-memory modern OpenWrt LuCI login + ubus JSON-RPC + rpcd UCI delta/apply/confirm emulator (`system.board`, `uci.get/set/revert/apply/confirm`, `luci-rpc.getWirelessDevices`, session cookies/logout).
+- `internal/drivers/eap`: legacy EAP web API tests for MD5 login/full URL normalization, wrong-password rejection, device/sysmod/basic/SSID reads, enabled/open/WEP/enterprise/radio-off/hidden classification, single- and 5 GHz/rate-limit rows, targeted key changes with exact `old`/`new` form payloads, non-key field preservation, idempotent applies, multi-target updates, validation-before-write and rollback to the exact baseline.
+- `internal/eapemu`: in-memory standalone TP-Link EAP `/data/*.json` emulator (MD5 login + JSESSIONID sessions, `sysmod`, `status.device`, `wireless.basic`, `wireless.ssids` load/update with strict form validation and timeout responses).
 - `internal/store`: encryption-at-rest checks, master-key checks, device/job persistence (including job target SSID lists), and Telegram settings persistence/encryption (token never in plaintext, blank-token preservation, runtime reset on token change, and last-group-message ID persistence/reset).
-- `internal/server`: full HTTP flow with a fake driver - setup, CSRF, device add, change, **per-SSID selection (guest-only, host-only, empty selection, missing SSID) and targeted rollback**, combined-mode change/rollback, post-save flap absorption by the stability check, auth/logout, secret-leak checks, **refresh-all endpoint (CSRF, live SSID/snapshot update, Last seen advance, offline failure preserving the previous snapshot, recovery, and reuse of the saved driver instead of auto-detection)**, end-to-end TP-Link Archer A6 V4 integration tests (real driver + protocol emulator, driver auto-detection with COMFAST registered first, Smart Connect on/off, host-only and guest-only SSID targeting), and an **end-to-end OpenWrt COMFAST CF-E314N v2 test** (real OpenWrt driver + LuCI/ubus emulator, full pasted LuCI URL, auto-detection with COMFAST/TP-Link registered first, guest-only change, rollback restoring every UCI field, refresh-all).
+- `internal/server`: full HTTP flow with a fake driver - setup, CSRF, device add, change, **per-SSID selection (guest-only, host-only, empty selection, missing SSID) and targeted rollback**, combined-mode change/rollback, post-save flap absorption by the stability check, auth/logout, secret-leak checks, **refresh-all endpoint (CSRF, live SSID/snapshot update, Last seen advance, offline failure preserving the previous snapshot, recovery, and reuse of the saved driver instead of auto-detection)**, end-to-end TP-Link Archer A6 V4 integration tests (real driver + protocol emulator, driver auto-detection with COMFAST registered first, Smart Connect on/off, host-only and guest-only SSID targeting), an **end-to-end OpenWrt COMFAST CF-E314N v2 test** (real OpenWrt driver + LuCI/ubus emulator, full pasted LuCI URL, auto-detection with COMFAST/TP-Link registered first, guest-only change, rollback restoring every UCI field, refresh-all), and an **end-to-end TP-Link EAP110-Outdoor test** (real EAP driver + `/data/*.json` emulator, auto-detection with COMFAST/TP-Link/OpenWrt registered first, guest-only SSID change, rollback restoring the baseline, refresh-all).
 - `internal/server` Telegram tests use a fake Bot API server (no real Telegram network access): settings validation/masking, group-only test message, token redaction, blank-token update, full `/change` conversation (allowlist, app-password rejection/rate limiting, numbered SSID selection, single-tap SSID/Cancel buttons, inline Yes/Cancel confirmation buttons, slash-prefixed input, new-password validation, no echo, confirmation, duplicate-confirmation protection, group `/id` but no group changes), **all-device refresh after the app password (live SSID appears, Last seen updates, offline devices are skipped with a warning)**, HTTP change/rollback notifications to the configured group only, **deletion of the previous password notification when a new password notification is posted, no deletion/tracking change for failed-job notices**, no notifications when disabled, concise `Status:` / `Selected SSIDs:` / `Password:` formatting with error reasons, truncation, **shared passwords printed once with separate labelled rows for different passwords**, HTML escaping, old-key omission, and failed-device password omission.
 
 ## Project layout
@@ -330,8 +363,10 @@ cmd/wifirotate/              executable entry point
 cmd/tplink-emu/              local Archer A6 V4 protocol emulator
 internal/driver/             vendor-neutral driver types + registry
 internal/drivers/comfast/    COMFAST SHpack driver + tests
+internal/drivers/eap/        TP-Link EAP standalone driver + tests
 internal/drivers/openwrt/    OpenWrt LuCI/ubus driver + tests
 internal/drivers/tplink/     TP-Link Archer A6 V4 SU/MER RPC driver + tests
+internal/eapemu/             TP-Link EAP standalone emulator implementation
 internal/openwrtemu/         OpenWrt LuCI/ubus emulator implementation
 internal/tplinkemu/          Archer A6 V4 protocol emulator implementation
 internal/store/              encrypted JSON store + tests
